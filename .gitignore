@@ -1,0 +1,8 @@
+target/
+
+# Game artwork crops used for calibration; not redistributed.
+ref/
+
+# Internal working notes (hypothesis logs and handoffs); kept locally, not published.
+docs/battle-gui-research-roadmap.md
+docs/handoff-v0.2.0-shader-swap.md

@@ -1,0 +1,8 @@
+{
+  "enabled": true,
+  "engine_temp_max": 500.0,
+  "afterburner_multiplier": 2.0,
+  "frame_offset_x": 0.0,
+  "frame_offset_y": 0.0,
+  "verbose_logging": false
+}

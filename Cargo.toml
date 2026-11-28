@@ -1,0 +1,20 @@
+[package]
+name = "hf-dynamic-hud"
+version = "1.0.0"
+edition = "2021"
+description = "HighFleet Steam 1.163: restores the pre-release cockpit dashboard (avion_main panel with four live gauges) around the battle ship panel."
+
+[lib]
+name = "hf_dynamic_hud"
+crate-type = ["cdylib"]
+
+[dependencies]
+highfleet-mod-api = { git = "https://github.com/logdot/Highfleet-Modloader.git", tag = "v4.0.0" }
+log = "0.4.35"
+patchy = { package = "patchy-rs", git = "https://github.com/logdot/patchy-rs.git", tag = "v0.1.0" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+windows-sys = { version = "0.61.2", features = [
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+] }
