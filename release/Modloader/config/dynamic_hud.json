@@ -1,8 +1,67 @@
 {
   "enabled": true,
+  "dashboard": "small",
   "engine_temp_max": 500.0,
   "afterburner_multiplier": 2.0,
   "frame_offset_x": 0.0,
   "frame_offset_y": 0.0,
-  "verbose_logging": false
+  "needle_smoothing_seconds": 0.1,
+  "xray_background": false,
+  "xray_skip": "none",
+  "xray_clear": "transparent",
+  "verbose_logging": false,
+  "probe_draws": false,
+  "small": {
+    "frame": {
+      "draw": true,
+      "sprite": "avion_main",
+      "hotspot": null
+    },
+    "screen_cutout": [4.0, 96.0],
+    "needle_art_offset": 180.0,
+    "dials": {
+      "thrust": { "draw": true, "x": 406.0, "y": 137.0, "start": 270.0, "sweep": 225.0, "scale": 1.0, "sprite": "avion_arrow_04" },
+      "altitude": { "draw": true, "x": 410.0, "y": 210.0, "start": 270.0, "sweep": 180.0, "scale": 1.0, "sprite": "avion_arrow_04" },
+      "temperature": { "draw": true, "x": 482.0, "y": 207.0, "start": 150.0, "sweep": 285.0, "scale": 1.0, "sprite": "avion_arrow_02" },
+      "fuel": { "draw": true, "x": 437.0, "y": 326.0, "start": 150.0, "sweep": 330.0, "scale": 1.0, "sprite": "avion_arrow_07" }
+    }
+  },
+  "large": {
+    "frame": {
+      "draw": true,
+      "sprite": "example2_panel",
+      "above_panel": 38.0,
+      "hotspot": null
+    },
+    "windows": {
+      "target": [675.0, 139.0, 187.0, 145.0],
+      "player": [4.0, 124.0, 210.0, 210.0],
+      "panel_size": [350.0, 300.0]
+    },
+    "needle_art_offset": 180.0,
+    "dials": {
+      "thrust": { "draw": true, "x": 74.0, "y": 66.0, "start": 270.0, "sweep": 225.0, "scale": 0.8, "sprite": "avion_arrow_02" },
+      "altitude": { "draw": true, "x": 271.0, "y": 156.0, "start": 270.0, "sweep": 180.0, "scale": 0.85, "sprite": "avion_arrow_04" },
+      "temperature": { "draw": true, "x": 274.0, "y": 271.0, "start": 150.0, "sweep": 285.0, "scale": 1.0, "sprite": "avion_arrow_04" },
+      "fuel": { "draw": true, "x": 367.0, "y": 160.0, "start": 150.0, "sweep": 330.0, "scale": 0.5, "sprite": "avion_arrow_07" }
+    },
+    "gun_dials": {
+      "draw": true,
+      "lamp_size": 13.0,
+      "gauges": [
+        { "draw": true, "source": "magazine", "group": 0, "x": 493.0, "y": 161.0, "start": -90.0, "sweep": 180.0, "scale": 0.75, "sprite": "avion_arrow_04", "lamp": [524.0, 187.0] },
+        { "draw": true, "source": "magazine", "group": 1, "x": 602.0, "y": 162.0, "start": -90.0, "sweep": 180.0, "scale": 0.75, "sprite": "avion_arrow_04", "lamp": [634.0, 187.0] },
+        { "draw": true, "source": "ammo", "group": 0, "x": 494.0, "y": 228.0, "start": -90.0, "sweep": 180.0, "scale": 0.75, "sprite": "avion_arrow_04", "lamp": [525.0, 255.0] },
+        { "draw": true, "source": "ammo", "group": 1, "x": 604.0, "y": 228.0, "start": -90.0, "sweep": 180.0, "scale": 0.75, "sprite": "avion_arrow_04", "lamp": [635.0, 255.0] }
+      ]
+    },
+    "lamps": {
+      "sprite": "fire",
+      "art_size": null,
+      "colour": "0xffff6030",
+      "temperature": { "draw": true, "at": [324.0, 313.0], "size": 17.0 },
+      "fire": { "draw": true, "at": [689.0, 313.0], "size": 13.0 },
+      "charge": { "draw": true, "at": [934.0, 136.0], "size": 14.0 }
+    }
+  }
 }

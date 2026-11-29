@@ -1,63 +1,47 @@
-//! The restored pre-release cockpit dashboard.
+//! Shared battle-HUD plumbing: the detour, the shader recipe and the sprite calls both dashboards
+//! draw through.
 //!
-//! Steam 1.163 still ships the arcade cockpit code (`handleBattleBackgrounds_`, `0x1401cf890`) and
-//! all of its artwork, but the central `avion_main` panel - the screen frame, the R-150, altitude,
-//! engine-temperature and fuel dials from the pre-release builds - was dropped: no executable
-//! string references `avion_main`. This module draws that panel around the ordinary battle ship
-//! panel and drives its four needles from live ship data.
+//! The hook is the left battle ship panel blit inside `VideoTask_RenderBattleScene`
+//! (`0x1403090fc`). It only runs when the game actually drew the panel, so the dashboards come and
+//! go with the battle HUD and never linger on the pre-battle screen. The trampoline records the
+//! panel's top-left and sprite, and then either
 //!
-//! Layout, measured on the artwork: the panel is 547 x 402 with a 350 x 300 transparent screen
-//! cut-out at (4, 96) - exactly the battle ship panel, which the game blits at (0, height - 300).
-//! The frame therefore sits at (-4, height - 396), and the dial centres are at (406, 137),
-//! (410, 210), (482, 207) and (437, 326) inside it.
+//! * replays the stock blit and draws the `small` (`avion_main`) dashboard around it, or
+//! * leaves the blit to the `large` dashboard, which draws the ship panel itself at half size
+//!   inside its own screen cut-out.
 //!
-//! Drawing happens in the battle renderer: the left battle ship panel blit (`0x1403090fc`) only
-//! runs when the game actually drew the panel, so the hook there records the panel position,
-//! replays the blit and then draws the dashboard. The needles are drawn in the same batch, so they
-//! stay on top of the frame.
+//! Both then draw their needles and lamps in the same batch (see `avion.rs` and `example2.rs`, the
+//! files are named after the artwork rather than the config value). `dashboard = "vanilla"` never
+//! reaches this module: no hook is installed at all.
 //!
 //! The batch runs under the engine's `ShaderDefault` effect, not under the battle pass's shader:
 //! `Gfx_QuadPositionFromExtents` / `Gfx_QuadRenderEx` submit through `Gfx_SubmitQuadA`, which emits
-//! the quad with whichever shader the D3D engine currently holds (`engine + 0x1a0`) and that
-//! shader picks the technique. `engine + 0x228` is the `ShaderDefault` instance `InitD3DEngine`
-//! builds; its `ps_modulate` technique is texture x vertex colour - the effect the whole GUI draws
-//! through. Each frame therefore swaps the engine's current shader to it for this batch, releases
-//! the effect to flush the quad (ShaderDefault stages vertices until released, exactly as the
-//! game's end-of-pass `checkD3DEngineStatus_` does), and puts the previous shader back.
+//! the quad with whichever shader the D3D engine currently holds (`engine + 0x1a0`) and that shader
+//! picks the technique. `engine + 0x228` is the `ShaderDefault` instance `InitD3DEngine` builds; its
+//! `ps_modulate` technique is texture x vertex colour - the effect the whole GUI draws through.
+//! Each frame therefore swaps the engine's current shader to it for this batch, releases the effect
+//! to flush the quad (ShaderDefault stages vertices until released), and puts the previous shader
+//! back.
 //!
-//! The sprite's blend byte is what decides **transparency**, and the battle ship panels use a
-//! composite value, not alpha blending: `0x10` (bit 4 set, bit 1 clear). `Render_SetBlendState`
-//! (`0x140086500`) rewrites the blend descriptor's `DestBlend` from bit 1 of that byte to
-//! `ONE` (additive) when bit 1 is clear and to `INV_SRC_ALPHA` (ordinary alpha blending, the
-//! descriptor `InitD3DEngine` builds at `engine + 0x7c`) when it is set. Additive is why the same
-//! art read as a ghost - a screenshot fit of `drawn = slope * art + offset` over the frame body
-//! gives slope `0.92` and offset `89` (the scene showing through), which alpha blending at
-//! `0.92` could not produce. `0x12` keeps the HUD's depth handling (bit 4) and adds alpha
-//! blending, so the art draws solid.
-//!
-//! Values:
-//! * R-150 - the current thrust as a fraction of the afterburner maximum. `Engine_ApplyThrustForce`
-//!   adds each firing engine's force into its bank sum (`creature +0x17fc` for bank 1, `+0x1800` for
-//!   bank 2); the stat pass sums the engine `m_mdl_thrust` into `+0x1664/+0x1668`, and holding Shift
-//!   doubles the delivered force (`creature +0xba8`), so full scale is `(left + right) * 2`.
-//! * Altitude - the hull's `y` (`+0x1844`) mapped linearly across the level's vertical bounds
-//!   (`LVL_HIGH.y` `0x1403c2bc4`, `LVL_LOW.y` `0x1403c2bcc`): the level bottom is 9 o'clock and the
-//!   top 3 o'clock, i.e. a half-circle. The world's y axis points down, so the ground is the larger
-//!   value.
-//! * Engine temperature - the average of every engine's `+0x2ec`, walked from the creature's
-//!   `thrusters` vector (`+0x1390`, stride 0x18). `Creature_AccumulatePartStats`' `+0x1824` cannot
-//!   be used: it adds only for parts whose `m_mdl_thrust == 0`, i.e. it sums non-engines.
-//! * Fuel - the same number the vanilla panel prints: `m_tele_fuel_total` (double, +0x1638) over
-//!   `m_init_fuel` (float, +0x1994).
+//! The sprite's blend byte is what decides **transparency**: `Render_SetBlendState` (`0x140086500`)
+//! rewrites the blend descriptor's `DestBlend` from bit 1 of that byte to `ONE` (additive) when bit
+//! 1 is clear and to `INV_SRC_ALPHA` (ordinary alpha blending) when it is set. The battle ship
+//! panels use `0x10` (bit 4 set, bit 1 clear - additive HUD by design), which is why copying that
+//! value made the phase-1 frame a ghost. Ordinary art draws with `0x02`; the additive value is
+//! kept for the lamp glow and the panels' default composite. **Bit 4 must stay clear**: it arms a
+//! one-quad screen-blend latch, which is what made the `large` frame translucent (§`BLEND_OPAQUE`).
 
 use std::ffi::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
-use patchy::Trampoline;
+use patchy::{Condition, Trampoline};
+use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_EXECUTE_READWRITE};
 
+use crate::avion;
 use crate::config;
+use crate::example2;
 use crate::mem;
 
 /// The left battle ship panel blit inside `VideoTask_RenderBattleScene`: `CALL
@@ -70,6 +54,13 @@ pub(crate) const CALL_BYTES: [u8; 5] = [0xe8, 0xbf, 0x94, 0xe6, 0xff];
 const CALL_RESUME: usize = 0x1_4030_9101;
 const PANEL_BLIT: usize = 0x1_4017_25c0;
 
+/// The right (target) panel blit, 85 bytes after the left one: `CALL Gfx_QuadPositionFromExtents`
+/// with the target's sprite in RCX, gated on the battle having a target. The `large` dashboard moves
+/// that panel into its own screen, so the stock blit is suppressed and the sprite recorded.
+pub(crate) const TARGET_CALL_SITE: usize = 0x1_4030_9151;
+pub(crate) const TARGET_CALL_BYTES: [u8; 5] = [0xe8, 0x6a, 0x94, 0xe6, 0xff];
+const TARGET_CALL_RESUME: usize = 0x1_4030_9156;
+
 /// The HGE instance pointer global; `Gfx_RenderQuad` hands `HGE + 8` to `Gfx_SubmitQuadA`, and
 /// that engine object holds the current shader.
 const HGE_POINTER: usize = 0x1_439e_8670;
@@ -81,7 +72,7 @@ pub(crate) const OFF_CURRENT_SHADER: usize = 0x1a0;
 /// The per-batch depth-state selector `D3DEngine_SubmitVertices` writes; `Render_SelectBlendState`
 /// (`0x140086d00`, really the depth-stencil selection: it ends in `OMSetDepthStencilState`) picks
 /// one of the three states `InitD3DEngine` created from it. `0` is the first one, whose descriptor
-/// has `DepthEnable = 0` - the overlay the HUD wants, so the dashboard is never depth-culled.
+/// has `DepthEnable = 0` - the overlay the HUD wants, so the dashboards are never depth-culled.
 pub(crate) const OFF_DEPTH_SELECT: usize = 0x1c4;
 /// The `ShaderDefault` instance `InitD3DEngine` constructs (its `+0x228` store).
 const OFF_DEFAULT_SHADER: usize = 0x228;
@@ -97,11 +88,27 @@ const ARCADE_FLAG: usize = 0x1_47fc_6fd4;
 /// CALL 0x140172ee0`.
 const LAYER_Z: usize = 0x1_4021_6480;
 const SET_Z: usize = 0x1_4017_2ee0;
-/// The sprite blend byte (`+0x168`): bit 0 selects the additive pixel-shader technique, bit 1
-/// alpha blending (without it `DestBlend` becomes `ONE`, i.e. additive), bit 4 the HUD's extra
-/// composite/depth handling. The battle panels use `0x10` (additive); the dashboard needs `0x12`,
-/// otherwise the art adds to the scene instead of covering it.
-const BLEND_OPAQUE: u32 = 0x12;
+/// The sprite blend byte (`+0x168`), read per quad by `Render_SetBlendState` (`0x140086500`).
+///
+/// | bit | effect |
+/// |---|---|
+/// | 0 | pixel-shader technique (`ps_add` vs `ps_modulate`, shader slot `+0x70`) |
+/// | 1 | `DestBlend`: clear = `ONE` (additive), set = `INV_SRC_ALPHA` (ordinary alpha) |
+/// | 4 | **the overlay latch**, see below |
+///
+/// Bit 4 is a trap: when a quad asks for it and the *previous* quad did not, the function copies the
+/// blend descriptor into `DAT_1403ef140`, builds the special `SrcBlend INV_DEST_COLOR / DestBlend
+/// ONE` variant (i.e. `dst + src * (1 - dst)`, a screen blend) and **writes it into the live
+/// descriptor at engine `+0x7c`**. Only the *next* call restores the saved one, so exactly one quad
+/// per such transition is drawn as a screen blend - a "translucent" quad.
+///
+/// That is what made the `large` frame translucent: in `small` mode the stock panel blit (`0x10`,
+/// emitted by our trampoline) absorbs the transition, but `large` skips that blit, so the *frame*
+/// was the first bit-4 quad after the battle pass and got the screen blend. The dashboard now
+/// leaves bit 4 clear everywhere: `0x02` is plain alpha blending, `0x00` plain additive, and the
+/// latch is never armed by us.
+pub(crate) const BLEND_OPAQUE: u32 = 0x02;
+pub(crate) const BLEND_ADDITIVE: u32 = 0x00;
 const HUD_LAYER: i32 = 3;
 
 const SPRITE_LOAD: usize = 0x1_4021_b0a0;
@@ -109,92 +116,477 @@ const RENDER_EX: usize = 0x1_4017_2aa0;
 const SET_COLOR: usize = 0x1_4017_2ae0;
 const SPRITE_BLEND: usize = 0x168;
 const SPRITE_SCALE: usize = 0x16c;
-const WHITE: u32 = 0xffff_ffff;
+const SPRITE_HOTSPOT: usize = 0x198;
+/// The artwork's own size in pixels (`+0x188` x `+0x18c`).
+const SPRITE_EXTENTS: usize = 0x188;
+pub(crate) const WHITE: u32 = 0xffff_ffff;
 
 const GET_PROFILE: usize = 0x1_4029_2a90;
 const PLAYER_CREATURE: usize = 0x1_4029_24b0;
+const GET_STATS: usize = 0x1_4028_1e00;
+
+/// The `large` dashboard's panel windows want the ship schematic and its text and nothing else, so
+/// the panel render target's own backdrop layer is skipped: `DrawNoiseHudOverlay` (`0x1402f7f00`)
+/// draws `noise_01` (350 x 315, the whole panel) plus `noise_strip_01/02/03` - the scanline/noise
+/// layer `DrawBattleShipPanel` calls last, with the argument rectangle `(0, 0, 350, 300)`. The map
+/// screen's `displayShortage` (`0x1402fa094`) calls the same function with a 287 x 197 rectangle, so
+/// the gate on the height keeps the rest of the game untouched.
+pub(crate) const NOISE_SITE: usize = 0x1_402f_7f00;
+/// `MOV RAX,RSP` + `MOV [RAX+8],RBX` - two whole instructions, no RIP-relative operand.
+pub(crate) const NOISE_BYTES: [u8; 7] = [0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x08];
+const NOISE_RESUME: usize = 0x1_402f_7f07;
+/// The ship panel's noise rectangle height (`DrawNoiseHudOverlay(0, 0, 350, 300)`).
+const PANEL_NOISE_HEIGHT: f32 = 300.0;
+/// `MOVAPS XMM0,XMM2; MOVAPS XMM1,XMM3` - the gate takes (width, height).
+const MOVAPS_WIDTH_HEIGHT: [u8; 6] = [0x0f, 0x28, 0xc2, 0x0f, 0x28, 0xcb];
+/// `TEST RAX,RAX`.
+const TEST_RAX: [u8; 3] = [0x48, 0x85, 0xc0];
+/// `SUB RSP,8` / `ADD RSP,8`: a function entry is 8 mod 16, `preserved_call`'s bridge is written for
+/// a mid-function (0 mod 16) site.
+const SUB_RSP_8: [u8; 4] = [0x48, 0x83, 0xec, 0x08];
+const ADD_RSP_8: [u8; 4] = [0x48, 0x83, 0xc4, 0x08];
+const RET: u8 = 0xc3;
+
+/// True when the noise layer may draw. The ship panel's own call returns false, everything else is
+/// left alone. Under `probe_draws` each distinct rectangle the game asks for is logged once, so
+/// a play log proves which calls the gate really sees.
+unsafe extern "C" fn noise_gate(width: f32, height: f32) -> u32 {
+    let panel = (height - PANEL_NOISE_HEIGHT).abs() < 1.0;
+    if config::get().probe_draws {
+        log_noise_call(width, height, panel);
+    }
+    u32::from(!panel)
+}
+
+static NOISE_LOGGED: AtomicU32 = AtomicU32::new(0);
+static NOISE_LAST: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// One line per distinct `(width, height)` the noise layer is called with, at most 8 of them.
+fn log_noise_call(width: f32, height: f32, skipped: bool) {
+    let key = width.to_bits() ^ height.to_bits().rotate_left(16);
+    if NOISE_LAST.swap(key, Ordering::Relaxed) == key {
+        return;
+    }
+    if NOISE_LOGGED.fetch_add(1, Ordering::Relaxed) >= 8 {
+        return;
+    }
+    log::info!(
+        "hf_dynamic_hud: noise layer called for {width:.0} x {height:.0} - {}",
+        if skipped {
+            "skipped (ship panel)"
+        } else {
+            "drawn (not the ship panel)"
+        }
+    );
+}
+
+/// The trampoline that skips `DrawNoiseHudOverlay` for the ship panel only: ask [`noise_gate`], and
+/// either return straight to the caller (the panel call) or replay the stolen prologue and continue
+/// in the original function.
+pub(crate) fn noise_trampoline() -> Trampoline {
+    let mut trampoline = Trampoline::new();
+    let draw = trampoline.new_label();
+    trampoline.bytes(&SUB_RSP_8);
+    trampoline.preserved_call(
+        noise_gate as *const (),
+        &MOVAPS_WIDTH_HEIGHT,
+        &[],
+        patchy::ReturnType::Rax,
+    );
+    trampoline.bytes(&ADD_RSP_8);
+    trampoline.bytes(&TEST_RAX);
+    trampoline.jump_if(Condition::NotEqual, draw);
+    // The panel's call: a plain return, exactly as the version that does not draw does.
+    trampoline.bytes(&[RET]);
+    trampoline.bind(draw).expect("the label is unbound once");
+    trampoline.bytes(&NOISE_BYTES);
+    trampoline.relative_jump(NOISE_RESUME);
+    trampoline
+}
+
+/// `DrawBattleShipPanel`'s entry, used **only** by the `probe_draws` diagnostic now: it opens the
+/// per-panel draw window. The panel's backdrop is not cleared here any more - the game clears the
+/// target itself, see [`PANEL_CLEAR_COLOUR_SITE`].
+pub(crate) const PANEL_SITE: usize = 0x1_402f_de80;
+/// `MOV RAX,RSP` + `MOV [RAX+0x18],RBX` - two whole instructions, no RIP-relative operand.
+pub(crate) const PANEL_BYTES: [u8; 7] = [0x48, 0x8b, 0xc4, 0x48, 0x89, 0x58, 0x18];
+const PANEL_RESUME: usize = 0x1_402f_de87;
+
+/// **The panel's backdrop is the game's own clear of the panel's render target.**
+///
+/// `D3DEngine_SetVertexColor` (`0x1400837a0`, a misnomer) is really
+/// `D3DEngine_ClearTarget(engine, target, argb)`: it splits the colour into four floats and calls
+/// `ID3D11DeviceContext::ClearRenderTargetView` - the device context's vtable slot `+0x190`, three
+/// above the `ClearDepthStencilView` (`+0x1a8`) that `Gfx_ClearDepthBuffer` uses - with the render
+/// target view taken from **`target + 0x58`**.
+///
+/// `DrawBattleShipPanel` calls it once, at its entry, with `0xff323c3c` (`0x1402fe00d`), and that is
+/// exactly the flat blue-grey plate the x-ray windows show: with every atlas blank it measures
+/// `(50, 60, 60)` = `0x32, 0x3c, 0x3c`. Nothing else paints it, which is why skipping the noise
+/// layer, the composites and the part draws never removed it.
+///
+/// The fix is therefore four bytes of data: the `imm32` of `MOV R8D, 0xff323c3c` becomes zero, so the
+/// game clears the panel to transparent black and the target then holds only the schematic and the
+/// text. Our additive composite leaves the frame art underneath untouched.
+pub(crate) const PANEL_CLEAR_COLOUR_SITE: usize = 0x1_402f_dfff;
+/// The stock clear colour, kept so a test can prove the patched immediate is the only difference.
+#[cfg(test)]
+pub(crate) const PANEL_CLEAR_COLOUR_VANILLA: [u8; 4] = [0x3c, 0x3c, 0x32, 0xff];
+pub(crate) const PANEL_CLEAR_COLOUR_TRANSPARENT: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
+
+/// The clear call's colour argument, so a wrong site can never be patched blindly:
+/// `MOV R8D, 0xff323c3c` at `0x1402fdffd` (six bytes), the immediate being the four patched bytes.
+pub(crate) const PANEL_CLEAR_INSTRUCTION_SITE: usize = 0x1_402f_dffd;
+pub(crate) const PANEL_CLEAR_INSTRUCTION: [u8; 6] = [0x41, 0xb8, 0x3c, 0x3c, 0x32, 0xff];
+pub(crate) const PANEL_CLEAR_INSTRUCTION_PATCHED: [u8; 6] = [0x41, 0xb8, 0x00, 0x00, 0x00, 0x00];
+
+/// Points the panel's own clear at transparent black. Verifies the whole six-byte instruction first
+/// (the Steam build unpacks itself during loader start, so the check is retried like every detour).
+pub(crate) fn patch_panel_clear_colour() -> Result<(), String> {
+    let mut problem = String::from("not readable");
+    for attempt in 0..=20 {
+        if mem::readable(PANEL_CLEAR_INSTRUCTION_SITE, PANEL_CLEAR_INSTRUCTION.len()) {
+            // SAFETY: the range was just proved readable and is exactly the instruction's length.
+            let current = unsafe {
+                std::slice::from_raw_parts(
+                    PANEL_CLEAR_INSTRUCTION_SITE as *const u8,
+                    PANEL_CLEAR_INSTRUCTION.len(),
+                )
+            };
+            if current == PANEL_CLEAR_INSTRUCTION_PATCHED {
+                return Ok(());
+            }
+            if current == PANEL_CLEAR_INSTRUCTION {
+                if attempt > 0 {
+                    log::info!(
+                        "hf_dynamic_hud: {:#x} matched after {attempt} retr(ies)",
+                        PANEL_CLEAR_INSTRUCTION_SITE
+                    );
+                }
+                // SAFETY: the instruction bytes were verified above.
+                return unsafe {
+                    write_code(PANEL_CLEAR_COLOUR_SITE, &PANEL_CLEAR_COLOUR_TRANSPARENT)
+                };
+            }
+            problem = format!("bytes {current:02x?} differ from the Steam 1.163 build");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Err(format!(
+        "{:#x}: {problem}; the panel keeps its dark backdrop",
+        PANEL_CLEAR_INSTRUCTION_SITE
+    ))
+}
+
+/// Writes `bytes` into an executable page, restoring the original protection afterwards.
+unsafe fn write_code(address: usize, bytes: &[u8]) -> Result<(), String> {
+    let mut previous = 0u32;
+    // SAFETY: `address` is inside a verified instruction; the protection change is scoped to those
+    // bytes and restored immediately.
+    let changed = unsafe {
+        VirtualProtect(
+            address as *const _,
+            bytes.len(),
+            PAGE_EXECUTE_READWRITE,
+            &mut previous,
+        )
+    };
+    if changed == 0 {
+        return Err(format!(
+            "VirtualProtect failed for {address:#x}; site not patched"
+        ));
+    }
+    // SAFETY: the page is writable for exactly these bytes.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), address as *mut u8, bytes.len()) };
+    let mut restored = 0u32;
+    // SAFETY: restoring the original protection; the return value is not needed.
+    unsafe { VirtualProtect(address as *const _, bytes.len(), previous, &mut restored) };
+    Ok(())
+}
+
+/// The callback of the panel-entry hook, which only feeds the `probe_draws` diagnostic.
+unsafe extern "C" fn panel_entry(surface: usize, depth: usize) {
+    let _ = depth;
+    let _ = catch_unwind(AssertUnwindSafe(|| open_panel_window(surface)));
+}
+
+/// The trampoline that clears the panel's target at the function's entry and then runs the original.
+pub(crate) fn panel_trampoline() -> Trampoline {
+    let mut trampoline = Trampoline::new();
+    trampoline.bytes(&SUB_RSP_8);
+    trampoline.preserved_call(panel_entry as *const (), &[], &[], patchy::ReturnType::None);
+    trampoline.bytes(&ADD_RSP_8);
+    trampoline.bytes(&PANEL_BYTES);
+    trampoline.relative_jump(PANEL_RESUME);
+    trampoline
+}
+
+/// One of the three draws in `DrawBattleShipPanel` that put the panel's 350 x 300 render target onto
+/// whatever render target is bound (the panel's own, in the two "before the parts" cases).
+///
+/// `D3DEngine_SubmitVertices` (`0x1400830f0`) submits a **single vertex** and switches the shader to
+/// its second argument, so these are not quad draws: the shader expands the one vertex over its own
+/// screen rect. `D3DEngine_DrawVertices1(engine, shader, src, arg4, flag)` takes the shader
+/// explicitly, `D3DEngine_DrawVertices1ToTarget(engine, src, state, resize)` uses the engine's
+/// default shader (`engine + 0x228`) - which is why `0x143a13980` is a *shader*, not a quad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompositeSite {
+    /// `DrawVertices1` with the screen-rect shader, right before the part loop.
+    Pre,
+    /// `DrawVertices1ToTarget` with the default shader, right after the part loop and before the
+    /// text: the normal battle path, and the only composite a real battle runs.
+    Mid,
+    /// The same `DrawVertices1ToTarget` on the branch whose player loop found no player at all.
+    Post,
+}
+
+/// The three composite call sites. The dashboard composites the panel itself, so skipping them costs
+/// the game's own panel draw and nothing else - but note `Post` is dead code in a real battle (its
+/// branch is the empty-profile fallback), which is why skipping `Pre` + `Post` alone changed nothing.
+pub(crate) const PANEL_COMPOSITE_SITES: [(CompositeSite, usize, [u8; 5], usize); 3] = [
+    // CALL D3DEngine_DrawVertices1
+    (
+        CompositeSite::Pre,
+        0x1_402f_e1e0,
+        [0xe8, 0xfb, 0x52, 0xd8, 0xff],
+        0x1_402f_e1e5,
+    ),
+    // CALL D3DEngine_DrawVertices1ToTarget
+    (
+        CompositeSite::Mid,
+        0x1_402f_e760,
+        [0xe8, 0x3b, 0x4e, 0xd8, 0xff],
+        0x1_402f_e765,
+    ),
+    // CALL D3DEngine_DrawVertices1ToTarget
+    (
+        CompositeSite::Post,
+        0x1_4030_0323,
+        [0xe8, 0x78, 0x32, 0xd8, 0xff],
+        0x1_4030_0328,
+    ),
+];
+
+/// A trampoline that does nothing but jump back: the patched call never runs.
+pub(crate) fn skip_trampoline(resume: usize) -> Trampoline {
+    let mut trampoline = Trampoline::new();
+    trampoline.relative_jump(resume);
+    trampoline
+}
+
+/// **Diagnostic only** (`probe_draws`): names the draw that paints the panels' backdrop.
+///
+/// `Gfx_QuadSetGeometry` (`0x1401720e0`) is the single place a sprite draw's geometry is built -
+/// `Gfx_QuadRenderEx` (`0x140172aa0`) calls it, and so does `Hud_DrawQueuedSprite` (`0x1402e0cf0`,
+/// the panel's part markers), i.e. every textured quad in the panel path passes through here. The
+/// probe therefore sees the panel's backdrop as one call with the artwork's size, which is what the
+/// guesses about the noise layer, the target clear and the three composites could not settle.
+///
+/// The first two instructions (`MOV RAX,RSP` + `MOVSS [RAX+0x20],XMM3`, 8 bytes) are stolen and
+/// replayed after the callback, so the shadow-space store lands where the original expects it.
+pub(crate) const QUAD_PROBE_SITE: usize = 0x1_4017_20e0;
+pub(crate) const QUAD_PROBE_BYTES: [u8; 8] = [0x48, 0x8b, 0xc4, 0xf3, 0x0f, 0x11, 0x58, 0x20];
+const QUAD_PROBE_RESUME: usize = 0x1_4017_20e8;
+/// `MOVAPS XMM0,XMM1; MOVAPS XMM1,XMM2; MOVAPS XMM2,XMM3` - `Gfx_QuadSetGeometry`'s x/y/rotation
+/// arrive in XMM1..XMM3 (the quad is argument 1, in RCX).
+const MOVAPS_QUAD_POSITION: [u8; 9] = [0x0f, 0x28, 0xc1, 0x0f, 0x28, 0xca, 0x0f, 0x28, 0xd3];
+/// A sprite's own artwork size (`+0x188` width, `+0x18c` height); the quad is scaled from it.
+const OFF_SPRITE_ART: usize = 0x188;
+/// Only artwork at least this big can be a full-panel plate (a part marker is far smaller).
+const PROBE_MIN_ART: f32 = 100.0;
+/// Cap on the probe's log lines inside one panel window.
+const PROBE_MAX_LINES: i32 = 120;
+/// The panel's earliest draws are logged whatever their size, so a plate drawn from a small
+/// stretched sprite still shows up; the rest are filtered by [`PROBE_MIN_ART`].
+const PROBE_EARLY_LINES: i32 = 25;
+
+static PROBE_LINES: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static PROBE_EARLY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// The first frames of a battle render the panels empty; wait this many blitted frames before
+/// logging, so the window catches a real battle instead of the pre-battle screen.
+const PROBE_MIN_FRAME: u32 = 90;
+/// How many panels get a log window.
+const PROBE_WINDOWS: u32 = 2;
+static PROBE_WINDOWS_OPENED: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "C" fn quad_probe(quad: usize, x: f32, y: f32, rotation: f32) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !config::get().probe_draws {
+            return;
+        }
+        if PROBE_LINES.fetch_sub(1, Ordering::Relaxed) <= 0 {
+            PROBE_LINES.store(0, Ordering::Relaxed);
+            return;
+        }
+        if quad < 0x1_0000 || !mem::readable(quad + OFF_SPRITE_ART, 0x10) {
+            return;
+        }
+        let width = unsafe { rd::<f32>(quad + OFF_SPRITE_ART) };
+        let height = unsafe { rd::<f32>(quad + OFF_SPRITE_ART + 4) };
+        if !width.is_finite() || !height.is_finite() {
+            return;
+        }
+        let early = PROBE_EARLY.fetch_sub(1, Ordering::Relaxed) > 0;
+        if !early && width.abs() < PROBE_MIN_ART && height.abs() < PROBE_MIN_ART {
+            return;
+        }
+        let blend = unsafe { rd::<u32>(quad + SPRITE_BLEND as usize) };
+        log::info!(
+            "hf_dynamic_hud: panel quad {quad:#x} at ({x:.1}, {y:.1}) rot {rotation:.2}, art \
+             {width:.0}x{height:.0}, blend {blend:#x}"
+        );
+    }));
+}
+
+/// The trampoline that logs large sprite draws and then builds the geometry as the game does.
+pub(crate) fn quad_probe_trampoline() -> Trampoline {
+    let mut trampoline = Trampoline::new();
+    // A function entry is 8 mod 16; `preserved_call`'s bridge is written for a mid-function site.
+    trampoline.bytes(&SUB_RSP_8);
+    trampoline.preserved_call(
+        quad_probe as *const (),
+        &MOVAPS_QUAD_POSITION,
+        &[],
+        patchy::ReturnType::None,
+    );
+    trampoline.bytes(&ADD_RSP_8);
+    trampoline.bytes(&QUAD_PROBE_BYTES);
+    trampoline.relative_jump(QUAD_PROBE_RESUME);
+    trampoline
+}
+
+/// The other half of the **diagnostic**: the two one-vertex submissions the panel composites use
+/// (`D3DEngine_DrawVertices1` `0x1400834e0` and `D3DEngine_DrawVertices1ToTarget` `0x1400835a0`).
+/// They do not go through `Gfx_QuadSetGeometry`, so a plate drawn this way would never show up in
+/// the sprite log. Both take their objects in RCX/RDX/R8, which is exactly a callback's first three
+/// integer arguments, so the trampolines need no argument setup at all.
+///
+/// The log is limited to the draws right after a ship panel starts rendering - a few dozen lines per
+/// panel instead of one per one-vertex draw in the whole renderer.
+pub(crate) const VERTEX_ONE_SITE: usize = 0x1_4008_34e0;
+pub(crate) const VERTEX_ONE_BYTES: [u8; 10] = [
+    0x48, 0x89, 0x5c, 0x24, 0x10, // MOV [RSP+0x10],RBX
+    0x48, 0x89, 0x6c, 0x24, 0x20, // MOV [RSP+0x20],RBP
+];
+const VERTEX_ONE_RESUME: usize = 0x1_4008_34ea;
+pub(crate) const VERTEX_TARGET_SITE: usize = 0x1_4008_35a0;
+pub(crate) const VERTEX_TARGET_BYTES: [u8; 6] = [
+    0x48, 0x89, 0x5c, 0x24, 0x18, // MOV [RSP+0x18],RBX
+    0x55, // PUSH RBP
+];
+const VERTEX_TARGET_RESUME: usize = 0x1_4008_35a6;
+
+/// Draws logged per ship-panel render, and how many panels get a window at all.
+const PANEL_WINDOW_LINES: i32 = 8;
+
+static PANEL_WINDOW: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Opens (or refreshes) the per-panel draw log window: one marker line, then the sprite draws and
+/// the one-vertex draws that follow it, for the first few panels of a battle that has really started.
+pub(crate) fn open_panel_window(surface: usize) {
+    if !config::get().probe_draws {
+        return;
+    }
+    if FRAME.load(Ordering::Relaxed) < PROBE_MIN_FRAME {
+        return;
+    }
+    if PROBE_WINDOWS_OPENED.fetch_add(1, Ordering::Relaxed) >= PROBE_WINDOWS {
+        return;
+    }
+    PANEL_WINDOW.store(PANEL_WINDOW_LINES, Ordering::Relaxed);
+    PROBE_LINES.store(PROBE_MAX_LINES, Ordering::Relaxed);
+    PROBE_EARLY.store(PROBE_EARLY_LINES, Ordering::Relaxed);
+    log::info!(
+        "hf_dynamic_hud: ship panel render at {surface:#x}, frame {} - logging the draws that \
+         follow",
+        FRAME.load(Ordering::Relaxed)
+    );
+}
+
+/// Logs one entry of the panel window; returns false once the window is closed.
+fn panel_window_log(label: &str, first: usize, second: usize, third: usize) -> bool {
+    if !config::get().probe_draws {
+        return false;
+    }
+    if PANEL_WINDOW.fetch_sub(1, Ordering::Relaxed) <= 0 {
+        PANEL_WINDOW.store(0, Ordering::Relaxed);
+        return false;
+    }
+    log::info!("hf_dynamic_hud: panel draw: {label} {first:#x}, {second:#x}, {third:#x}");
+    true
+}
+
+unsafe extern "C" fn vertex_one_probe(engine: usize, object: usize, source: usize) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        panel_window_log("DrawVertices1(engine, shader, src)", engine, object, source);
+    }));
+}
+
+unsafe extern "C" fn vertex_target_probe(engine: usize, source: usize, state: usize) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        panel_window_log(
+            "DrawVertices1ToTarget(engine, src, state)",
+            engine,
+            source,
+            state,
+        );
+    }));
+}
+
+pub(crate) fn vertex_one_trampoline() -> Trampoline {
+    let mut trampoline = Trampoline::new();
+    trampoline.bytes(&SUB_RSP_8);
+    trampoline.preserved_call(
+        vertex_one_probe as *const (),
+        &[],
+        &[],
+        patchy::ReturnType::None,
+    );
+    trampoline.bytes(&ADD_RSP_8);
+    trampoline.bytes(&VERTEX_ONE_BYTES);
+    trampoline.relative_jump(VERTEX_ONE_RESUME);
+    trampoline
+}
+
+pub(crate) fn vertex_target_trampoline() -> Trampoline {
+    let mut trampoline = Trampoline::new();
+    trampoline.bytes(&SUB_RSP_8);
+    trampoline.preserved_call(
+        vertex_target_probe as *const (),
+        &[],
+        &[],
+        patchy::ReturnType::None,
+    );
+    trampoline.bytes(&ADD_RSP_8);
+    trampoline.bytes(&VERTEX_TARGET_BYTES);
+    trampoline.relative_jump(VERTEX_TARGET_RESUME);
+    trampoline
+}
 
 /// Creature fields (1.163, `hf_notes` physics findings and the Ghidra `Creature` type).
 /// The two engine-force sums: bank 1 (`0x66` commands) and bank 2 (`0x67`), added per firing
 /// engine by `Engine_ApplyThrustForce`.
-const OFF_BANK_ONE_FORCE: usize = 0x17fc;
-const OFF_BANK_TWO_FORCE: usize = 0x1800;
-const OFF_THRUST_LEFT: usize = 0x1664;
-const OFF_THRUST_RIGHT: usize = 0x1668;
-const OFF_THRUSTERS: usize = 0x1390;
-const OFF_HULL_Y: usize = 0x1844;
-const OFF_FUEL_TOTAL: usize = 0x1638;
-const OFF_FUEL_INIT: usize = 0x1994;
-const LINK_STRIDE: usize = 0x18;
+pub(crate) const OFF_BANK_ONE_FORCE: usize = 0x17fc;
+pub(crate) const OFF_BANK_TWO_FORCE: usize = 0x1800;
+pub(crate) const OFF_THRUST_LEFT: usize = 0x1664;
+pub(crate) const OFF_THRUST_RIGHT: usize = 0x1668;
+pub(crate) const OFF_THRUSTERS: usize = 0x1390;
+pub(crate) const OFF_HULL_Y: usize = 0x1844;
+pub(crate) const OFF_FUEL_TOTAL: usize = 0x1638;
+pub(crate) const OFF_FUEL_INIT: usize = 0x1994;
+pub(crate) const LINK_STRIDE: usize = 0x18;
 /// A part's temperature (`Body_ThermalStep`'s `T`).
-const OFF_PART_TEMPERATURE: usize = 0x2ec;
+pub(crate) const OFF_PART_TEMPERATURE: usize = 0x2ec;
+/// A part's `Stats` index and the two `Stats` fields the thrust dials need.
+pub(crate) const OFF_STATS_INDEX: usize = 0x188;
 
 /// Level vertical bounds (`LVL_HIGH.y` is the bottom, `LVL_LOW.y` the top; the world y axis is
 /// down).
 const LEVEL_HIGH_Y: usize = 0x1_403c_2bc4;
 const LEVEL_LOW_Y: usize = 0x1_403c_2bcc;
 
-/// `avion_main`'s hotspot (it is drawn by hotspot position).
-const FRAME_HOTSPOT: (f32, f32) = (273.0, 201.0);
-/// The artwork's screen cut-out, relative to the frame's top-left: the 350 x 300 ship panel.
-const SCREEN_CUTOUT: (f32, f32) = (4.0, 96.0);
-
-/// One dial: its centre inside the frame, and the needle sweep in degrees clockwise from 12
-/// o'clock (start at 0, end at 1). The start angles come from the printed marks on the artwork;
-/// the altitude numbers 100/200/500 are unevenly spaced, so that dial is swept linearly instead.
-struct Dial {
-    x: f32,
-    y: f32,
-    start_degrees: f32,
-    sweep_degrees: f32,
-    sprite: &'static [u8],
-}
-
-const R150: Dial = Dial {
-    x: 406.0,
-    y: 137.0,
-    start_degrees: 270.0,
-    sweep_degrees: 225.0,
-    sprite: b"avion_arrow_04\0",
-};
-const ALTITUDE: Dial = Dial {
-    x: 410.0,
-    y: 210.0,
-    start_degrees: 270.0,
-    sweep_degrees: 180.0,
-    sprite: b"avion_arrow_04\0",
-};
-const TEMPERATURE: Dial = Dial {
-    x: 482.0,
-    y: 207.0,
-    start_degrees: 150.0,
-    sweep_degrees: 285.0,
-    sprite: b"avion_arrow_02\0",
-};
-const FUEL: Dial = Dial {
-    x: 437.0,
-    y: 326.0,
-    start_degrees: 150.0,
-    sweep_degrees: 330.0,
-    sprite: b"avion_arrow_07\0",
-};
-
-/// The needle artwork points down at rotation 0, so a needle aimed `degrees` clockwise from 12
-/// o'clock needs `degrees - 180` of rotation.
-const NEEDLE_ART_OFFSET: f32 = 180.0;
-
-struct Sprites {
-    frame: usize,
-    r150: usize,
-    altitude: usize,
-    temperature: usize,
-    fuel: usize,
-}
-
-static SPRITES: OnceLock<Sprites> = OnceLock::new();
-static LOAD_FAILED: AtomicBool = AtomicBool::new(false);
-static LOGGED_VALUES: AtomicBool = AtomicBool::new(false);
-
+/// `Sprite_LoadByNameAndSetFields(name, blend, colour)`; the dashboards overwrite the blend on every
+/// draw, so the value here only matters until the first one.
 type SpriteLoadFn = unsafe extern "win64" fn(*const c_char, i32, u32) -> usize;
 type RenderExFn = unsafe extern "win64" fn(usize, f32, f32, f32, f32, f32);
 type SetColorFn = unsafe extern "win64" fn(usize, u32, i32);
@@ -202,23 +594,27 @@ type SetZFn = unsafe extern "win64" fn(usize, f32, i32);
 type LayerZFn = unsafe extern "win64" fn(i32) -> f32;
 type GetProfileFn = unsafe extern "win64" fn() -> usize;
 type PlayerCreatureFn = unsafe extern "win64" fn(usize, u32) -> usize;
+type GetStatsFn = unsafe extern "win64" fn(i32) -> usize;
 
-unsafe fn rd<T: Copy>(address: usize) -> T {
+pub(crate) unsafe fn rd<T: Copy>(address: usize) -> T {
     (address as *const T).read_unaligned()
 }
 
-pub(crate) fn trampoline() -> Trampoline {
+pub(crate) fn trampoline(dashboard: config::Dashboard) -> Trampoline {
     let mut trampoline = Trampoline::new();
     // The preserved call keeps RCX (the panel sprite) and XMM1/XMM2 (its position) intact, while
-    // the argument setup hands the callback the panel's top-left as two floats.
+    // the argument setup hands the callback the panel's top-left (two floats) and its sprite.
     trampoline.preserved_call(
         remember_overlay as *const (),
-        &MOVAPS_XMM0_XMM1_MOVAPS_XMM1_XMM2,
+        &MOVAPS_PANEL_POSITION_AND_SPRITE,
         &[],
         patchy::ReturnType::None,
     );
-    // The blit the detour replaced, replayed with those preserved arguments.
-    trampoline.absolute_call(PANEL_BLIT as *const ());
+    // The small frame wraps the stock panel in place, so its blit must still happen; the large one
+    // draws both panels itself, and `vanilla` is never hooked.
+    if dashboard != config::Dashboard::Large {
+        trampoline.absolute_call(PANEL_BLIT as *const ());
+    }
     // After the panel quad, so the dashboard sits over the screen and under later HUD passes.
     trampoline.preserved_call(
         draw_overlay as *const (),
@@ -230,117 +626,128 @@ pub(crate) fn trampoline() -> Trampoline {
     trampoline
 }
 
-/// `MOVAPS XMM0,XMM1; MOVAPS XMM1,XMM2` - the panel position becomes the callback's two floats.
-const MOVAPS_XMM0_XMM1_MOVAPS_XMM1_XMM2: [u8; 6] = [0x0f, 0x28, 0xc1, 0x0f, 0x28, 0xca];
+/// The trampoline for the target panel blit, installed only by the `large` dashboard: record the
+/// sprite (the dashboard draws it inside its own screen) and skip the stock blit.
+pub(crate) fn target_trampoline() -> Trampoline {
+    let mut trampoline = Trampoline::new();
+    // RCX already holds the sprite, which is the callback's only argument.
+    trampoline.preserved_call(
+        remember_target as *const (),
+        &[],
+        &[],
+        patchy::ReturnType::None,
+    );
+    trampoline.relative_jump(TARGET_CALL_RESUME);
+    trampoline
+}
+
+/// `MOVAPS XMM0,XMM1; MOVAPS XMM1,XMM2; MOV R8,RCX` - the panel position becomes the callback's
+/// two floats and the panel sprite its third argument.
+const MOVAPS_PANEL_POSITION_AND_SPRITE: [u8; 9] =
+    [0x0f, 0x28, 0xc1, 0x0f, 0x28, 0xca, 0x49, 0x89, 0xc8];
 
 static PENDING: AtomicBool = AtomicBool::new(false);
 static PANEL_X: AtomicU32 = AtomicU32::new(0);
 static PANEL_Y: AtomicU32 = AtomicU32::new(0);
+static PANEL_SPRITE: AtomicUsize = AtomicUsize::new(0);
+static TARGET_SPRITE: AtomicUsize = AtomicUsize::new(0);
+/// The frame on which the game last blitted the target panel. The target blit only happens while
+/// the battle has a target, so a stale sprite must stop being drawn the moment it stops - otherwise
+/// the last target stays in the dashboard's window after it dies.
+static FRAME: AtomicU32 = AtomicU32::new(0);
+static TARGET_FRAME: AtomicU32 = AtomicU32::new(0);
+/// How many frames a recorded target sprite stays valid (the dashboard draws it one frame late).
+const TARGET_LIFETIME: u32 = 2;
 
-unsafe extern "C" fn remember_overlay(panel_x: f32, panel_y: f32) {
+unsafe extern "C" fn remember_overlay(panel_x: f32, panel_y: f32, panel_sprite: usize) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if unsafe { rd::<u8>(ARCADE_FLAG) } != 0 {
-            return;
+        unsafe {
+            if rd::<u8>(ARCADE_FLAG) != 0 {
+                return;
+            }
         }
         if panel_x.is_finite() && panel_y.is_finite() {
             PANEL_X.store(panel_x.to_bits(), Ordering::Relaxed);
             PANEL_Y.store(panel_y.to_bits(), Ordering::Relaxed);
+            PANEL_SPRITE.store(panel_sprite, Ordering::Relaxed);
+            FRAME.fetch_add(1, Ordering::Relaxed);
             PENDING.store(true, Ordering::Relaxed);
         }
     }));
 }
 
-unsafe extern "C" fn draw_overlay() {
+/// Records the target panel's sprite for the `large` dashboard, which draws it inside its own screen
+/// instead of the bottom-right corner.
+unsafe extern "C" fn remember_target(target_sprite: usize) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        unsafe {
+            if rd::<u8>(ARCADE_FLAG) != 0 {
+                return;
+            }
+        }
+        if target_sprite >= 0x1_0000 {
+            TARGET_SPRITE.store(target_sprite, Ordering::Relaxed);
+            TARGET_FRAME.store(FRAME.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+    }));
+}
+
+/// The target panel's sprite if the game drew it recently, else zero.
+fn live_target_sprite() -> usize {
+    let frame = FRAME.load(Ordering::Relaxed);
+    let seen = TARGET_FRAME.load(Ordering::Relaxed);
+    if frame.wrapping_sub(seen) > TARGET_LIFETIME {
+        return 0;
+    }
+    TARGET_SPRITE.load(Ordering::Relaxed)
+}
+
+pub(crate) unsafe extern "C" fn draw_overlay() {
     let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
         if !PENDING.swap(false, Ordering::Relaxed) {
             return;
         }
         let panel_x = f32::from_bits(PANEL_X.load(Ordering::Relaxed));
         let panel_y = f32::from_bits(PANEL_Y.load(Ordering::Relaxed));
-        draw(panel_x, panel_y);
+        let panel_sprite = PANEL_SPRITE.load(Ordering::Relaxed);
+        match config::get().dashboard {
+            config::Dashboard::Vanilla => {}
+            config::Dashboard::Small => avion::draw(panel_x, panel_y),
+            config::Dashboard::Large => {
+                example2::draw(panel_x, panel_y, panel_sprite, live_target_sprite())
+            }
+        }
     }));
-}
-
-/// # Safety
-///
-/// Runs inside `VideoTask_RenderBattleScene`, on the game thread.
-unsafe fn draw(panel_x: f32, panel_y: f32) {
-    let Some(sprites) = (unsafe { sprites() }) else {
-        return;
-    };
-    // Never overlay a broken dashboard: without the effect swap the current pass's shader decides
-    // the technique, and the sprite path needs `ShaderDefault`'s texture-array technique.
-    let Some(mut shader) = (unsafe { DefaultShader::begin() }) else {
-        return;
-    };
-
-    let config = config::get();
-    // The frame is placed so that its screen cut-out holds the panel; the config values nudge it.
-    let frame_x = panel_x - SCREEN_CUTOUT.0 + config.frame_offset_x;
-    let frame_y = panel_y - SCREEN_CUTOUT.1 + config.frame_offset_y;
-
-    // The frame first: the panel quad was just flushed, and the art's screen cut-out is
-    // transparent, so the panel shows through it.
-    unsafe {
-        render(
-            sprites.frame,
-            frame_x + FRAME_HOTSPOT.0,
-            frame_y + FRAME_HOTSPOT.1,
-            0.0,
-        )
-    };
-
-    let values = unsafe { values() };
-    let dials = [
-        (&R150, sprites.r150, values.r150),
-        (&ALTITUDE, sprites.altitude, values.altitude),
-        (&TEMPERATURE, sprites.temperature, values.temperature),
-        (&FUEL, sprites.fuel, values.fuel),
-    ];
-    for (dial, sprite, value) in dials {
-        unsafe {
-            render(
-                sprite,
-                frame_x + dial.x,
-                frame_y + dial.y,
-                needle_rotation(dial, value),
-            )
-        };
-    }
-
-    if config.verbose_logging && !QUAD_LOGGED.swap(true, Ordering::Relaxed) {
-        unsafe { log_blend_state() };
-    }
-
-    // Flush the batch now, while the dashboard still owns the current shader.
-    unsafe { shader.finish() };
-
-    if config.verbose_logging && !LOGGED_VALUES.swap(true, Ordering::Relaxed) {
-        log::info!(
-            "hf_dynamic_hud: frame at ({frame_x:.0}, {frame_y:.0}) for panel ({panel_x:.0}, \
-             {panel_y:.0}); values {:.3} / {:.3} / {:.3} / {:.3} \
-             (thrust / altitude / engine temp / fuel)",
-            values.r150,
-            values.altitude,
-            values.temperature,
-            values.fuel
-        );
-    }
 }
 
 static SHADER_PROBLEM_REPORTED: AtomicBool = AtomicBool::new(false);
 /// The engine whose depth-state selector our draws keep in the overlay (depth-test-off) state,
 /// set between `begin` and `finish`.
-static DRAW_ENGINE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DRAW_ENGINE: AtomicUsize = AtomicUsize::new(0);
 static QUAD_LOGGED: AtomicBool = AtomicBool::new(false);
 
+/// The blend descriptor the engine has bound right now: (`+0x78` = the last flags it applied,
+/// `+0x8c` = the `DestBlend` of the descriptor). `DestBlend` 6 is alpha blending, 2 is additive.
+pub(crate) fn bound_blend() -> Option<(u32, u32)> {
+    let engine = DRAW_ENGINE.load(Ordering::Relaxed);
+    if engine < 0x1_0000 || !mem::readable(engine + 0x78, 0x18) {
+        return None;
+    }
+    Some((unsafe { rd::<u32>(engine + 0x78) }, unsafe {
+        rd::<u32>(engine + 0x8c)
+    }))
+}
+
 /// Logs the blend descriptor the last submitted quad left behind, once. `DestBlend` (`+0x8c`) is
-/// `6` (`INV_SRC_ALPHA`, alpha blending) after `0x12` and `2` (`ONE`, additive) after `0x10`.
+/// `6` (`INV_SRC_ALPHA`, alpha blending) after `0x02` and `2` (`ONE`, additive) after `0x00`.
 ///
 /// # Safety
 ///
 /// Game thread, between `DefaultShader::begin` and `finish`.
-unsafe fn log_blend_state() {
+pub(crate) unsafe fn log_blend_state() {
+    if QUAD_LOGGED.swap(true, Ordering::Relaxed) {
+        return;
+    }
     let engine = DRAW_ENGINE.load(Ordering::Relaxed);
     if engine < 0x1_0000 || !mem::readable(engine + 0x7c, 0x28) {
         log::warn!("hf_dynamic_hud: the blend descriptor is not readable on {engine:#x}");
@@ -363,8 +770,8 @@ unsafe fn log_blend_state() {
     );
 }
 
-/// The engine's current effect, swapped to `ShaderDefault` for the dashboard's own batch.
-struct DefaultShader {
+/// The engine's current effect, swapped to `ShaderDefault` for a dashboard batch.
+pub(crate) struct DefaultShader {
     engine: usize,
     previous: usize,
     default: usize,
@@ -381,7 +788,7 @@ impl DefaultShader {
     /// # Safety
     ///
     /// Game thread, inside `VideoTask_RenderBattleScene`, with the HGE instance live.
-    unsafe fn begin() -> Option<Self> {
+    pub(crate) unsafe fn begin() -> Option<Self> {
         let engine = unsafe { engine() }?;
         // SAFETY: the engine fields were proved readable.
         let default = unsafe { rd::<usize>(engine + OFF_DEFAULT_SHADER) };
@@ -436,7 +843,7 @@ impl DefaultShader {
     /// # Safety
     ///
     /// Must run on the same game-thread draw as [`DefaultShader::begin`].
-    unsafe fn finish(&mut self) {
+    pub(crate) unsafe fn finish(&mut self) {
         // ShaderDefault stages vertices until its release slot flushes them.
         unsafe { release_effect(self.default) };
         DRAW_ENGINE.store(0, Ordering::Relaxed);
@@ -527,26 +934,26 @@ fn report_shader_problem(problem: &str) {
     }
 }
 
-/// The needle's rotation in radians for a 0..1 value.
-fn needle_rotation(dial: &Dial, value: f32) -> f32 {
-    let value = if value.is_finite() {
-        value.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let degrees = dial.start_degrees + value * dial.sweep_degrees - NEEDLE_ART_OFFSET;
-    degrees.to_radians()
+/// The sprite's hotspot, i.e. the point `Gfx_QuadRenderEx` places at the given coordinates.
+///
+/// # Safety
+///
+/// `sprite` must be a live media sprite.
+pub(crate) unsafe fn sprite_hotspot(sprite: usize) -> (f32, f32) {
+    (unsafe { rd::<f32>(sprite + SPRITE_HOTSPOT) }, unsafe {
+        rd::<f32>(sprite + SPRITE_HOTSPOT + 4)
+    })
 }
 
-unsafe fn render(sprite: usize, x: f32, y: f32, rotation: f32) {
+pub(crate) unsafe fn render(sprite: usize, x: f32, y: f32, rotation: f32) {
     unsafe { render_scaled(sprite, x, y, rotation, 1.0) };
 }
 
-unsafe fn render_scaled(sprite: usize, x: f32, y: f32, rotation: f32, scale: f32) {
+pub(crate) unsafe fn render_scaled(sprite: usize, x: f32, y: f32, rotation: f32, scale: f32) {
     unsafe { render_scaled_colored(sprite, x, y, rotation, scale, WHITE) };
 }
 
-unsafe fn render_scaled_colored(
+pub(crate) unsafe fn render_scaled_colored(
     sprite: usize,
     x: f32,
     y: f32,
@@ -554,15 +961,27 @@ unsafe fn render_scaled_colored(
     scale: f32,
     colour: u32,
 ) {
-    // The panel blit's own setup (the HUD layer's Z), except that the blend byte is `0x12`: the
-    // panel's `0x10` only clears the alpha-bit, which makes the descriptor additive.
+    unsafe { render_scaled_colored_blend(sprite, x, y, rotation, scale, colour, BLEND_OPAQUE) };
+}
+
+pub(crate) unsafe fn render_scaled_colored_blend(
+    sprite: usize,
+    x: f32,
+    y: f32,
+    rotation: f32,
+    scale: f32,
+    colour: u32,
+    blend: u32,
+) {
+    // The panel blit's own setup (the HUD layer's Z) plus our own blend byte - never the stock
+    // panel's `0x10`, whose bit 4 arms the screen-blend latch (see `BLEND_OPAQUE`).
     let layer_z: LayerZFn = unsafe { std::mem::transmute(LAYER_Z) };
     let set_z: SetZFn = unsafe { std::mem::transmute(SET_Z) };
     unsafe { set_z(sprite, layer_z(HUD_LAYER), -1) };
     unsafe {
         (sprite as *mut u32)
             .byte_add(SPRITE_BLEND)
-            .write_unaligned(BLEND_OPAQUE)
+            .write_unaligned(blend)
     };
     unsafe {
         (sprite as *mut f32)
@@ -576,74 +995,377 @@ unsafe fn render_scaled_colored(
         unsafe { ((engine + OFF_DEPTH_SELECT) as *mut u8).write_unaligned(0) };
     }
     let set_color: SetColorFn = unsafe { std::mem::transmute(SET_COLOR) };
-    // White, all corners: the shared media copy may have been recoloured by another user.
+    // All corners: the shared media sprite may have been recoloured by another user.
     unsafe { set_color(sprite, colour, -1) };
     let render_ex: RenderExFn = unsafe { std::mem::transmute(RENDER_EX) };
     // scaleY 0 means "same as scaleX".
     unsafe { render_ex(sprite, x, y, rotation, scale, 0.0) };
 }
 
-unsafe fn sprites() -> Option<&'static Sprites> {
-    if LOAD_FAILED.load(Ordering::Relaxed) {
-        return None;
+/// The HGE object pointer global (deref once): `hge = *(0x143a119e0)`.
+const HGE_OBJECT: usize = 0x1_43a1_19e0;
+/// The application clock, in seconds, at `HGE + 0xd68` (an `f32`; pausing freezes it).
+const HGE_CLOCK: usize = 0xd68;
+
+/// The application clock, or `NaN` before the HGE object exists.
+///
+/// Every gameplay timer in this mod uses it: the needle smoothing and the reload display must stop
+/// with a paused game rather than glide on wall-clock time.
+pub(crate) fn game_clock() -> f32 {
+    if !mem::readable(HGE_OBJECT, 8) {
+        return f32::NAN;
     }
-    if let Some(sprites) = SPRITES.get() {
-        return Some(sprites);
+    // SAFETY: the pointer slot is readable; the object pointer is checked before the field read.
+    let hge = unsafe { rd::<usize>(HGE_OBJECT) };
+    if hge >= 0x1_0000 && mem::readable(hge + HGE_CLOCK, 4) {
+        // SAFETY: the HGE object and the field were just proved readable.
+        unsafe { rd::<f32>(hge + HGE_CLOCK) }
+    } else {
+        f32::NAN
     }
-    let load: SpriteLoadFn = unsafe { std::mem::transmute(SPRITE_LOAD) };
-    let load_one = |name: &'static [u8], label: &str| -> Option<usize> {
-        // SAFETY: the names are NUL-terminated ASCII from the shipped .res files.
-        let sprite = unsafe { load(name.as_ptr() as *const c_char, 0, WHITE) };
-        if sprite == 0 {
-            log::warn!("hf_dynamic_hud: sprite '{label}' not found; the dashboard is disabled");
-            LOAD_FAILED.store(true, Ordering::Relaxed);
-            None
-        } else {
-            Some(sprite)
-        }
+}
+
+/// Needle slots: the four ship dials, then the four gun gauges.
+pub(crate) const NEEDLE_DIALS: usize = 0;
+pub(crate) const NEEDLE_GUNS: usize = 4;
+const NEEDLES: usize = 8;
+
+/// One smooth value per needle, so a gauge glides to its target instead of snapping.
+struct Needles {
+    values: [f32; NEEDLES],
+    primed: bool,
+    /// The clock reading of the frame being drawn.
+    clock: f32,
+    /// Seconds since the previous frame, or infinite when the value must snap (first frame, a new
+    /// battle, a clock that went backwards).
+    dt: f32,
+    ship: usize,
+}
+
+static NEEDLES_STATE: Mutex<Needles> = Mutex::new(Needles {
+    values: [0.0; NEEDLES],
+    primed: false,
+    clock: f32::NAN,
+    dt: f32::INFINITY,
+    ship: 0,
+});
+
+fn needles() -> std::sync::MutexGuard<'static, Needles> {
+    // A dashboard must not die because a panic poisoned the lock.
+    NEEDLES_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Starts a frame's smoothing: one clock reading and one `dt` for every needle, the same for all of
+/// them so the first gauge of the frame cannot eat the whole step.
+///
+/// A new battle (a different player creature), a clock that went backwards or an unreadable clock
+/// all snap every needle to its target on the next [`needle`] call, which is what stops a needle
+/// from the previous battle gliding into place.
+///
+/// # Safety
+///
+/// Game thread, inside the battle renderer.
+pub(crate) unsafe fn needles_begin_frame() {
+    let clock = game_clock();
+    let ship = unsafe { player_ship() };
+    let mut state = needles();
+    let gap = clock - state.clock;
+    let reset = !state.primed
+        || ship != state.ship
+        || !clock.is_finite()
+        || !(clock >= state.clock)
+        || state.clock.is_nan()
+        // A gap this long is not a frame: it is the pre-combat screen or the map between battles.
+        || gap > 30.0;
+    state.dt = if reset { f32::INFINITY } else { gap };
+    state.clock = clock;
+    state.ship = ship;
+    state.primed = clock.is_finite();
+}
+
+/// True on a frame that snapped every needle - the first one of a battle, as far as the dashboards
+/// can tell (a new player creature, a clock that restarted, or a gap too long to be a frame). The
+/// gun gauges use it to forget the previous battle's ammo capacities.
+pub(crate) fn needles_snapped() -> bool {
+    !needles().dt.is_finite()
+}
+
+/// The smoothed value of one needle slot, advanced towards `target` for this frame.
+///
+/// With `needle_smoothing_seconds` `tau > 0` the value moves by `(target - value) * (1 - exp(-dt /
+/// tau))`; `tau <= 0`, a non-finite `tau` or a snapping frame jump straight to the target.
+pub(crate) fn needle(index: usize, target: f32) -> f32 {
+    let target = if target.is_finite() { target } else { 0.0 };
+    let tau = config::get().needle_smoothing_seconds;
+    let mut state = needles();
+    let dt = state.dt;
+    let Some(value) = state.values.get_mut(index) else {
+        return target;
     };
-    let frame = load_one(b"avion_main\0", "avion_main")?;
-    let r150 = load_one(R150.sprite, "avion_arrow_04")?;
-    let altitude = load_one(ALTITUDE.sprite, "avion_arrow_04")?;
-    let temperature = load_one(TEMPERATURE.sprite, "avion_arrow_02")?;
-    let fuel = load_one(FUEL.sprite, "avion_arrow_07")?;
-    log::info!(
-        "hf_dynamic_hud: sprites loaded (frame {frame:#x}, needles {r150:#x} {altitude:#x} \
-         {temperature:#x} {fuel:#x})"
-    );
-    Some(SPRITES.get_or_init(|| Sprites {
-        frame,
-        r150,
-        altitude,
-        temperature,
-        fuel,
-    }))
+    *value = smoothing_step(*value, target, dt, tau);
+    *value
 }
 
-struct Values {
-    r150: f32,
-    altitude: f32,
-    temperature: f32,
-    fuel: f32,
+/// One smoothing step: `value + (target - value) * (1 - exp(-dt / tau))`.
+///
+/// `tau` is the time constant, so a step is 63 % done after `tau`, 86 % after `2 tau` and 95 % after
+/// `3 tau`, and the same after the same elapsed time at any frame rate. An infinite `dt` (the snap
+/// frames), a `tau` of zero or less, or a non-finite `tau` all jump straight to the target.
+pub(crate) fn smoothing_step(value: f32, target: f32, dt: f32, tau: f32) -> f32 {
+    if !dt.is_finite() || !(tau > 0.0) || !tau.is_finite() {
+        return target;
+    }
+    let value = if value.is_finite() { value } else { target };
+    value + (target - value) * (1.0 - (-dt / tau).exp())
 }
 
-unsafe fn values() -> Values {
-    let config = config::get();
+/// Draws one needle: its animation name, position, rotation in radians and art scale.
+///
+/// # Safety
+///
+/// Game thread, between `DefaultShader::begin` and `finish`.
+pub(crate) unsafe fn draw_needle(name: &str, x: f32, y: f32, rotation: f32, scale: f32) {
+    let Some(sprite) = (unsafe { sprite(name) }) else {
+        return;
+    };
+    unsafe { render_scaled_colored(sprite, x, y, rotation, scale, WHITE) };
+}
+
+/// Draws one configured gauge needle, `dial` pixels from the frame's top-left, for a 0..1 value.
+///
+/// # Safety
+///
+/// Game thread, between `DefaultShader::begin` and `finish`.
+pub(crate) unsafe fn draw_dial(
+    dial: &crate::layout::Dial,
+    art_offset: f32,
+    frame_x: f32,
+    frame_y: f32,
+    value: f32,
+) {
+    if !dial.draw {
+        return;
+    }
+    let Some(sprite) = (unsafe { sprite(&dial.sprite) }) else {
+        return;
+    };
+    unsafe {
+        render_scaled_colored(
+            sprite,
+            frame_x + dial.x,
+            frame_y + dial.y,
+            dial.rotation(art_offset, value),
+            dial.scale,
+            WHITE,
+        )
+    };
+}
+
+/// Loads one media sprite by name, or logs and returns `None` (the caller latches its own failure).
+///
+/// # Safety
+///
+/// Game thread; the name must be a NUL-terminated string from a shipped `.res` file.
+pub(crate) unsafe fn load_sprite(name: &[u8], label: &str) -> Option<usize> {
+    let load: SpriteLoadFn = unsafe { std::mem::transmute(SPRITE_LOAD) };
+    let sprite = unsafe { load(name.as_ptr() as *const c_char, 0, WHITE) };
+    if sprite == 0 {
+        log::warn!("hf_dynamic_hud: sprite '{label}' not found; that gauge is not drawn");
+        None
+    } else {
+        Some(sprite)
+    }
+}
+
+/// The sprite names the layout asks for, resolved on first use - a custom layout may name any
+/// animation the game ships. A name that does not exist stays `None`, so a broken gauge says so
+/// once instead of every frame.
+static SPRITE_CACHE: Mutex<Vec<(String, Option<usize>)>> = Mutex::new(Vec::new());
+
+/// Resolves one animation name (`avion_arrow_04`, `fire`, ...) to its live media sprite.
+///
+/// # Safety
+///
+/// Game thread, inside the battle renderer.
+pub(crate) unsafe fn sprite(name: &str) -> Option<usize> {
+    // A lock here can only be poisoned by a panic inside this function, and a dashboard must not
+    // die because of one.
+    let mut cache = SPRITE_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((_, sprite)) = cache.iter().find(|(known, _)| known == name) {
+        return *sprite;
+    }
+    let mut terminated = Vec::with_capacity(name.len() + 1);
+    terminated.extend_from_slice(name.as_bytes());
+    terminated.push(0);
+    let sprite = unsafe { load_sprite(&terminated, name) };
+    cache.push((String::from(name), sprite));
+    sprite
+}
+
+/// The artwork's own width and height, i.e. how large the animation is at scale 1.
+///
+/// # Safety
+///
+/// `sprite` must be a live media sprite.
+pub(crate) unsafe fn sprite_size(sprite: usize) -> (f32, f32) {
+    (unsafe { rd::<f32>(sprite + SPRITE_EXTENTS) }, unsafe {
+        rd::<f32>(sprite + SPRITE_EXTENTS + 4)
+    })
+}
+
+/// The player's ship, or 0 when the profile has none.
+///
+/// # Safety
+///
+/// Game thread; the profile and the creature list are live only inside a battle.
+pub(crate) unsafe fn player_ship() -> usize {
     let profile: GetProfileFn = unsafe { std::mem::transmute(GET_PROFILE) };
     let player_creature: PlayerCreatureFn = unsafe { std::mem::transmute(PLAYER_CREATURE) };
     let profile = unsafe { profile() };
-    let ship = if profile == 0 {
-        0
-    } else {
-        unsafe { player_creature(profile, 0) }
-    };
-    if ship < 0x1_0000 {
-        return Values {
-            r150: 0.0,
+    if profile < 0x1_0000 {
+        return 0;
+    }
+    unsafe { player_creature(profile, 0) }
+}
+
+/// The part pointers of the creature's `thrusters` vector (the stat pass fills it with parts whose
+/// `m_mdl_thrust != 0`, i.e. engines). Returns how many of `out` were filled.
+///
+/// # Safety
+///
+/// `ship` must be a live creature (checked by the caller).
+pub(crate) unsafe fn thruster_parts(ship: usize, out: &mut [usize]) -> usize {
+    let begin = unsafe { rd::<usize>(ship + OFF_THRUSTERS) };
+    let end = unsafe { rd::<usize>(ship + OFF_THRUSTERS + 8) };
+    if begin < 0x1_0000 || end <= begin {
+        return 0;
+    }
+    let count = (end - begin) / LINK_STRIDE;
+    let mut written = 0;
+    for index in 0..count.min(out.len()) {
+        let record = begin + index * LINK_STRIDE;
+        if !mem::readable(record, LINK_STRIDE) {
+            continue;
+        }
+        // The Link record's node (the part body) is at +8.
+        let part = unsafe { rd::<usize>(record + 8) };
+        if part >= 0x1_0000 && mem::readable(part, 8) {
+            out[written] = part;
+            written += 1;
+        }
+    }
+    written
+}
+
+/// One float field of the part's Stats record (`GetStats` `0x140281e00`), or `None` when the part,
+/// its stats index or the field does not resolve.
+///
+/// # Safety
+///
+/// `part` must be a live part body.
+pub(crate) unsafe fn part_stat(part: usize, offset: usize) -> Option<f32> {
+    unsafe { part_stat_record(part, offset) }.map(|address| unsafe { rd::<f32>(address) })
+}
+
+/// One integer field (the magazine size) of the part's Stats record.
+///
+/// # Safety
+///
+/// `part` must be a live part body.
+pub(crate) unsafe fn part_stat_int(part: usize, offset: usize) -> Option<i32> {
+    unsafe { part_stat_record(part, offset) }.map(|address| unsafe { rd::<i32>(address) })
+}
+
+/// The address of one readable Stats field, or `None` when the part, its stats index or the field
+/// does not resolve. Every Stats read goes through here so the guard exists once.
+///
+/// # Safety
+///
+/// `part` must be a live part body.
+unsafe fn part_stat_record(part: usize, offset: usize) -> Option<usize> {
+    if part < 0x1_0000 || !mem::readable(part + OFF_STATS_INDEX, 4) {
+        return None;
+    }
+    let get_stats: GetStatsFn = unsafe { std::mem::transmute(GET_STATS) };
+    let stats = unsafe { get_stats(rd::<i32>(part + OFF_STATS_INDEX)) };
+    if stats < 0x1_0000 || !mem::readable(stats + offset, 4) {
+        return None;
+    }
+    Some(stats + offset)
+}
+
+/// The mean and the hottest engine temperature, walked from the creature's `thrusters` vector.
+///
+/// The creature's `+0x1824` accumulator cannot be used: `Creature_AccumulatePartStats` adds to it
+/// only for parts whose `m_mdl_thrust == 0`, so it sums non-engines and never moves a dial.
+///
+/// # Safety
+///
+/// `ship` must be a live creature (checked by the caller).
+pub(crate) unsafe fn engine_temperatures(ship: usize) -> (f32, f32) {
+    let mut parts = [0usize; MAX_ENGINES];
+    let count = unsafe { thruster_parts(ship, &mut parts) };
+    let mut sum = 0.0f32;
+    let mut engines = 0usize;
+    let mut hottest = 0.0f32;
+    for &part in &parts[..count] {
+        if !mem::readable(part + OFF_PART_TEMPERATURE, 4) {
+            continue;
+        }
+        let temperature = unsafe { rd::<f32>(part + OFF_PART_TEMPERATURE) };
+        if temperature.is_finite() {
+            sum += temperature;
+            engines += 1;
+            if temperature > hottest {
+                hottest = temperature;
+            }
+        }
+    }
+    (sum / engines.max(1) as f32, hottest)
+}
+
+/// 64 engines is far past any flown design; a longer vector is truncated (and logged by the
+/// dashboards that care).
+pub(crate) const MAX_ENGINES: usize = 64;
+
+/// The four live numbers both dashboards read, already turned into dial fractions.
+pub(crate) struct ShipValues {
+    /// Current thrust over the afterburner maximum (the R-150 / РАСХОД dial).
+    pub(crate) thrust: f32,
+    /// Hull altitude across the level's vertical bounds.
+    pub(crate) altitude: f32,
+    /// Mean engine temperature over `engine_temp_max`.
+    pub(crate) temperature: f32,
+    /// The hottest engine's temperature, raw.
+    pub(crate) hottest: f32,
+    /// `m_tele_fuel_total / m_init_fuel`.
+    pub(crate) fuel: f32,
+}
+
+impl Default for ShipValues {
+    fn default() -> Self {
+        Self {
+            thrust: 0.0,
             altitude: 0.0,
             temperature: 0.0,
+            hottest: 0.0,
             fuel: 0.0,
-        };
+        }
+    }
+}
+
+/// # Safety
+///
+/// Game thread, inside the battle renderer.
+pub(crate) unsafe fn ship_values() -> ShipValues {
+    let config = config::get();
+    let ship = unsafe { player_ship() };
+    if ship < 0x1_0000 {
+        return ShipValues::default();
     }
 
     let bank_one_force = unsafe { rd::<f32>(ship + OFF_BANK_ONE_FORCE) };
@@ -656,69 +1378,29 @@ unsafe fn values() -> Values {
     let low_y = unsafe { rd::<f32>(LEVEL_LOW_Y) };
     let hull_y = unsafe { rd::<f32>(ship + OFF_HULL_Y) };
 
-    let (engine_temp_sum, engines) = unsafe { engine_temperatures(ship) };
+    let (engine_temp, hottest) = unsafe { engine_temperatures(ship) };
 
     let fuel_total = unsafe { rd::<f64>(ship + OFF_FUEL_TOTAL) };
     let fuel_init = unsafe { rd::<f32>(ship + OFF_FUEL_INIT) } as f64;
 
-    Values {
-        r150: fraction(bank_one_force + bank_two_force, max_thrust),
+    ShipValues {
+        thrust: fraction(bank_one_force + bank_two_force, max_thrust),
         altitude: fraction(high_y - hull_y, high_y - low_y),
-        temperature: fraction(
-            engine_temp_sum / engines.max(1) as f32,
-            config.engine_temp_max,
-        ),
+        temperature: fraction(engine_temp, config.engine_temp_max),
+        hottest: if hottest.is_finite() { hottest } else { 0.0 },
         fuel: fraction_64(fuel_total, fuel_init),
     }
 }
 
-/// The sum of every engine's temperature and the engine count, walked from the creature's
-/// `thrusters` vector (the stat pass fills it with parts whose `m_mdl_thrust != 0`).
-///
-/// The creature's `+0x1824` accumulator cannot be used: `Creature_AccumulatePartStats` adds to it
-/// only for parts whose `m_mdl_thrust == 0`, so it sums non-engine temperatures and never moves the
-/// dial.
-///
-/// # Safety
-///
-/// `ship` must be a live player creature (checked by the caller).
-unsafe fn engine_temperatures(ship: usize) -> (f32, usize) {
-    let begin = unsafe { rd::<usize>(ship + OFF_THRUSTERS) };
-    let end = unsafe { rd::<usize>(ship + OFF_THRUSTERS + 8) };
-    if end <= begin || begin < 0x1_0000 {
-        return (0.0, 0);
-    }
-    let count = (end - begin) / LINK_STRIDE;
-    let mut sum = 0.0f32;
-    let mut engines = 0usize;
-    for index in 0..count {
-        let record = begin + index * LINK_STRIDE;
-        if !mem::readable(record, LINK_STRIDE) {
-            continue;
-        }
-        // The Link record's node (the part body) is at +8.
-        let part = unsafe { rd::<usize>(record + 8) };
-        if part < 0x1_0000 || !mem::readable(part + OFF_PART_TEMPERATURE, 4) {
-            continue;
-        }
-        let temperature = unsafe { rd::<f32>(part + OFF_PART_TEMPERATURE) };
-        if temperature.is_finite() {
-            sum += temperature;
-            engines += 1;
-        }
-    }
-    (sum, engines)
-}
-
 /// `value / full`, clamped to 0..1; a non-positive or non-finite `full` reads 0.
-fn fraction(value: f32, full: f32) -> f32 {
+pub(crate) fn fraction(value: f32, full: f32) -> f32 {
     if !value.is_finite() || !full.is_finite() || full <= 0.0 {
         return 0.0;
     }
     (value / full).clamp(0.0, 1.0)
 }
 
-fn fraction_64(value: f64, full: f64) -> f32 {
+pub(crate) fn fraction_64(value: f64, full: f64) -> f32 {
     if !value.is_finite() || !full.is_finite() || full <= 0.0 {
         return 0.0;
     }
@@ -730,33 +1412,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_needle_converges_the_same_at_60_and_144_fps() {
+        // A full-scale step through one time constant: 63 % after tau, 95 % after three.
+        let run = |fps: f32, seconds: f32| {
+            let dt = 1.0 / fps;
+            let steps = (seconds * fps).round() as usize;
+            let mut value = 0.0f32;
+            for _ in 0..steps {
+                value = smoothing_step(value, 1.0, dt, 0.1);
+            }
+            value
+        };
+        let slow = run(60.0, 0.1);
+        let fast = run(144.0, 0.1);
+        assert!((slow - (1.0 - (-1.0f32).exp())).abs() < 1e-3, "{slow}");
+        assert!(
+            (slow - fast).abs() < 0.02,
+            "0.1 s is 0.1 s at any frame rate, give or take one frame: {slow} vs {fast}"
+        );
+        // Three time constants is what the eye reads as "arrived".
+        for fps in [60.0, 144.0] {
+            assert!(run(fps, 0.3) > 0.94, "{fps} fps");
+        }
+        // The default 0.1 s tau: 20 frames at 144 fps is 95 % of the way.
+        assert!(run(144.0, 0.3) < 0.96);
+    }
+
+    #[test]
+    fn a_zero_tau_snaps_and_a_zero_step_holds() {
+        assert_eq!(smoothing_step(0.0, 1.0, 0.02, 0.0), 1.0);
+        assert_eq!(smoothing_step(0.0, 1.0, 0.02, -1.0), 1.0);
+        assert_eq!(smoothing_step(0.0, 1.0, 0.02, f32::NAN), 1.0);
+        assert_eq!(
+            smoothing_step(0.4, 1.0, f32::INFINITY, 0.1),
+            1.0,
+            "a new battle snaps"
+        );
+        assert_eq!(
+            smoothing_step(0.4, 1.0, 0.0, 0.1),
+            0.4,
+            "a paused frame holds"
+        );
+        // A value that was never set starts from the target rather than from NaN.
+        assert_eq!(smoothing_step(f32::NAN, 1.0, 0.02, 0.1), 1.0);
+    }
+
+    #[test]
     fn the_hook_site_is_the_left_panel_blit() {
         assert_eq!(CALL_SITE, 0x1403090fc);
         assert_eq!(CALL_RESUME, CALL_SITE + CALL_BYTES.len());
         assert_eq!(CALL_BYTES, [0xe8, 0xbf, 0x94, 0xe6, 0xff]);
     }
 
-    #[test]
-    fn the_trampoline_replays_the_blit_then_draws() {
+    fn trampoline_parts(dashboard: config::Dashboard) -> (Vec<u8>, usize, Option<usize>) {
         const BASE: usize = 0x1_4004_0000;
-        let code = trampoline().build(BASE).expect("builds");
-        // The preserved call keeps RCX/XMM1/XMM2, and the setup hands the callback (x, y).
-        assert_eq!(code[0], 0x50, "PUSH RAX starts the preserved call");
-        assert!(
-            code.windows(6)
-                .any(|window| window == MOVAPS_XMM0_XMM1_MOVAPS_XMM1_XMM2),
-            "the panel position is forwarded as two floats"
-        );
+        let code = trampoline(dashboard).build(BASE).expect("builds");
         let blit = (PANEL_BLIT as u64).to_le_bytes();
-        let blit_at = code
-            .windows(8)
-            .position(|window| window == blit)
-            .expect("the panel blit is replayed with the preserved arguments");
+        let blit_at = code.windows(8).position(|window| window == blit);
         let draw = (draw_overlay as *const () as usize as u64).to_le_bytes();
         let draw_at = code
             .windows(8)
             .position(|window| window == draw)
-            .expect("the dashboard is drawn from the same trampoline");
+            .expect("the dashboard is drawn from the trampoline");
+        (code, draw_at, blit_at)
+    }
+
+    #[test]
+    fn the_small_trampoline_replays_the_blit_then_draws() {
+        let (code, draw_at, blit_at) = trampoline_parts(config::Dashboard::Small);
+        let blit_at = blit_at.expect("the panel blit is replayed");
+        // The preserved call keeps RCX/XMM1/XMM2, and the setup hands over (x, y, sprite).
+        assert_eq!(code[0], 0x50, "PUSH RAX starts the preserved call");
+        assert!(
+            code.windows(MOVAPS_PANEL_POSITION_AND_SPRITE.len())
+                .any(|window| window == MOVAPS_PANEL_POSITION_AND_SPRITE),
+            "the panel position and sprite are forwarded"
+        );
         assert!(
             blit_at < draw_at,
             "the panel quad is submitted before the dashboard batch"
@@ -764,8 +1495,48 @@ mod tests {
         let jump_at = code.len() - 5;
         assert_eq!(code[jump_at], 0xe9);
         let displacement = i32::from_le_bytes(code[jump_at + 1..].try_into().unwrap());
-        let next = (BASE + jump_at + 5) as isize;
+        let next = (0x1_4004_0000 + jump_at + 5) as isize;
         assert_eq!(next + displacement as isize, CALL_RESUME as isize);
+    }
+
+    #[test]
+    fn the_large_trampoline_leaves_the_blit_to_the_dashboard() {
+        let (_, _, blit_at) = trampoline_parts(config::Dashboard::Large);
+        assert_eq!(blit_at, None, "the stock blit must not be replayed");
+    }
+
+    #[test]
+    fn the_target_trampoline_records_and_skips_the_stock_blit() {
+        const BASE: usize = 0x1_4004_0000;
+        let code = target_trampoline().build(BASE).expect("builds");
+        let remember = (remember_target as *const () as usize as u64).to_le_bytes();
+        assert!(
+            code.windows(8).any(|window| window == remember),
+            "the target sprite is recorded"
+        );
+        let blit = (PANEL_BLIT as u64).to_le_bytes();
+        assert_eq!(
+            code.windows(8).position(|window| window == blit),
+            None,
+            "the target panel must not be blitted in place"
+        );
+        assert_eq!(TARGET_CALL_SITE, CALL_SITE + 0x55);
+        assert_eq!(
+            TARGET_CALL_RESUME,
+            TARGET_CALL_SITE + TARGET_CALL_BYTES.len()
+        );
+        let jump_at = code.len() - 5;
+        assert_eq!(code[jump_at], 0xe9);
+        let displacement = i32::from_le_bytes(code[jump_at + 1..].try_into().unwrap());
+        let next = (BASE + jump_at + 5) as isize;
+        assert_eq!(next + displacement as isize, TARGET_CALL_RESUME as isize);
+    }
+
+    #[test]
+    fn the_vanilla_option_still_replays_the_blit() {
+        // `vanilla` installs no hook at all; if it ever did, it must leave the blit alone.
+        let (_, _, blit_at) = trampoline_parts(config::Dashboard::Vanilla);
+        assert!(blit_at.is_some());
     }
 
     #[test]
@@ -782,50 +1553,144 @@ mod tests {
     #[test]
     fn the_sprite_blend_byte_selects_alpha_blending() {
         // `Render_SetBlendState` reads bit 1 only: clear means `DestBlend = ONE` (additive), set
-        // means `INV_SRC_ALPHA` (alpha). Bit 0 picks the additive pixel shader, bit 4 the HUD's
-        // extra composite/depth handling that the battle panels also ask for.
+        // means `INV_SRC_ALPHA` (alpha). Bit 0 picks the additive pixel shader. Bit 4 is the
+        // overlay latch that screen-blends exactly one quad per transition, so the dashboards stay
+        // clear of it - see the constant's docs.
         assert_eq!(BLEND_OPAQUE & 1, 0, "bit 0 must stay clear: ps_modulate");
         assert_eq!(BLEND_OPAQUE & 2, 2, "bit 1 is the alpha-blend bit");
-        assert_eq!(BLEND_OPAQUE, 0x12);
+        assert_eq!(
+            BLEND_OPAQUE & 0x10,
+            0,
+            "bit 4 must stay clear: no screen-blend latch"
+        );
+        assert_eq!(BLEND_OPAQUE, 0x02);
+        // The lamp glow and the additive panels keep `DestBlend = ONE`.
+        assert_eq!(BLEND_ADDITIVE & 2, 0, "the additive draws stay additive");
+        assert_eq!(BLEND_ADDITIVE & 0x10, 0, "and stay out of the latch too");
+        assert_eq!(BLEND_ADDITIVE, 0x00);
     }
 
     #[test]
-    fn the_frame_lands_on_the_panel_cutout() {
-        // The panel arrives as (x, y); the frame's cut-out is SCREEN_CUTOUT inside it.
-        let defaults = config::Config::default();
-        let (panel_x, panel_y) = (0.0f32, 1080.0 - 300.0);
-        let frame_x = panel_x - SCREEN_CUTOUT.0 + defaults.frame_offset_x;
-        let frame_y = panel_y - SCREEN_CUTOUT.1 + defaults.frame_offset_y;
-        assert_eq!(frame_x + SCREEN_CUTOUT.0, panel_x);
-        assert_eq!(frame_y + SCREEN_CUTOUT.1, panel_y);
+    fn the_noise_trampoline_skips_only_the_ship_panel() {
+        const BASE: usize = 0x1_4004_0000;
+        let code = noise_trampoline().build(BASE).expect("builds");
+        assert_eq!(NOISE_SITE, 0x1402f7f00);
+        assert_eq!(NOISE_RESUME, NOISE_SITE + NOISE_BYTES.len());
+        // The gate is called with (width, height) and its result decides via `TEST RAX,RAX`.
+        let gate = (noise_gate as *const () as usize as u64).to_le_bytes();
+        let call_at = code
+            .windows(8)
+            .position(|window| window == gate)
+            .expect("the gate is called");
+        let setup_at = code
+            .windows(MOVAPS_WIDTH_HEIGHT.len())
+            .position(|window| window == MOVAPS_WIDTH_HEIGHT)
+            .expect("the gate receives the rectangle's size");
+        let test_at = code
+            .windows(TEST_RAX.len())
+            .position(|window| window == TEST_RAX)
+            .expect("the result is tested");
+        assert!(setup_at < call_at && call_at < test_at);
+        // The skip path is a bare `RET`, after the 6-byte near conditional jump that leads to the
+        // draw path; that path replays the stolen prologue first.
+        assert_eq!(
+            code[test_at + TEST_RAX.len()],
+            0x0f,
+            "a near Jcc follows the test"
+        );
+        assert_eq!(code[test_at + TEST_RAX.len() + 6], RET);
+        let stolen_at = code
+            .windows(NOISE_BYTES.len())
+            .position(|window| window == NOISE_BYTES)
+            .expect("the stolen prologue is replayed");
+        assert!(test_at < stolen_at, "the skip path precedes the replay");
+        let jump_at = code.len() - 5;
+        assert_eq!(code[jump_at], 0xe9);
+        let displacement = i32::from_le_bytes(code[jump_at + 1..].try_into().unwrap());
+        let next = (BASE + jump_at + 5) as isize;
+        assert_eq!(next + displacement as isize, NOISE_RESUME as isize);
     }
 
     #[test]
-    fn a_value_of_zero_points_at_the_start_and_one_at_the_end() {
-        let dial = &FUEL;
-        // rotation is measured from the artwork's down-pointing rest pose
-        let start = needle_rotation(dial, 0.0).to_degrees();
-        let end = needle_rotation(dial, 1.0).to_degrees();
-        assert!((start - (dial.start_degrees - 180.0)).abs() < 1e-3);
-        assert!((end - (dial.start_degrees + dial.sweep_degrees - 180.0)).abs() < 1e-3);
-        assert!((end - start - dial.sweep_degrees).abs() < 1e-3);
+    fn the_panel_trampoline_replays_the_entry() {
+        const BASE: usize = 0x1_4004_0000;
+        let code = panel_trampoline().build(BASE).expect("builds");
+        assert_eq!(PANEL_SITE, 0x1402fde80);
+        assert_eq!(PANEL_RESUME, PANEL_SITE + PANEL_BYTES.len());
+        assert_eq!(&code[..SUB_RSP_8.len()], &SUB_RSP_8);
+        let entry = (panel_entry as *const () as usize as u64).to_le_bytes();
+        let call_at = code
+            .windows(8)
+            .position(|window| window == entry)
+            .expect("the probe hook runs first");
+        assert!(call_at >= SUB_RSP_8.len());
+        let add_at = code
+            .windows(ADD_RSP_8.len())
+            .position(|window| window == ADD_RSP_8)
+            .expect("the stack frame is restored");
+        let stolen_at = code
+            .windows(PANEL_BYTES.len())
+            .position(|window| window == PANEL_BYTES)
+            .expect("the stolen prologue is replayed");
+        assert!(call_at < add_at && add_at < stolen_at);
+        let jump_at = code.len() - 5;
+        assert_eq!(code[jump_at], 0xe9);
+        let displacement = i32::from_le_bytes(code[jump_at + 1..].try_into().unwrap());
+        let next = (BASE + jump_at + 5) as isize;
+        assert_eq!(next + displacement as isize, PANEL_RESUME as isize);
     }
 
     #[test]
-    fn needle_values_are_clamped_and_nan_reads_zero() {
-        assert!(
-            (needle_rotation(&R150, 2.0).to_degrees()
-                - (R150.start_degrees + R150.sweep_degrees - 180.0))
-                .abs()
-                < 1e-3
+    fn the_quad_probe_replays_the_entry_and_returns_the_bridge() {
+        const BASE: usize = 0x1_4004_0000;
+        let code = quad_probe_trampoline().build(BASE).expect("builds");
+        assert_eq!(QUAD_PROBE_SITE, 0x1401720e0);
+        assert_eq!(QUAD_PROBE_RESUME, QUAD_PROBE_SITE + QUAD_PROBE_BYTES.len());
+        // The stolen prologue is `MOV RAX,RSP` + `MOVSS [RAX+0x20],XMM3`: two whole instructions,
+        // replayed after the callback so the shadow-space store still sees the entry stack.
+        assert_eq!(&QUAD_PROBE_BYTES[..3], &[0x48, 0x8b, 0xc4]);
+        assert_eq!(&QUAD_PROBE_BYTES[3..], &[0xf3, 0x0f, 0x11, 0x58, 0x20]);
+        assert_eq!(&code[..SUB_RSP_8.len()], &SUB_RSP_8);
+        let probe = (quad_probe as *const () as usize as u64).to_le_bytes();
+        let call_at = code
+            .windows(8)
+            .position(|window| window == probe)
+            .expect("the probe is called");
+        let setup_at = code
+            .windows(MOVAPS_QUAD_POSITION.len())
+            .position(|window| window == MOVAPS_QUAD_POSITION)
+            .expect("x, y and the rotation are forwarded");
+        let add_at = code
+            .windows(ADD_RSP_8.len())
+            .position(|window| window == ADD_RSP_8)
+            .expect("the stack is restored");
+        let stolen_at = code
+            .windows(QUAD_PROBE_BYTES.len())
+            .position(|window| window == QUAD_PROBE_BYTES)
+            .expect("the stolen prologue is replayed");
+        assert!(setup_at < call_at && call_at < add_at && add_at < stolen_at);
+        let jump_at = code.len() - 5;
+        assert_eq!(code[jump_at], 0xe9);
+        let displacement = i32::from_le_bytes(code[jump_at + 1..].try_into().unwrap());
+        let next = (BASE + jump_at + 5) as isize;
+        assert_eq!(next + displacement as isize, QUAD_PROBE_RESUME as isize);
+    }
+
+    #[test]
+    fn the_backdrop_fix_patches_the_clear_colour_immediate() {
+        // `MOV R8D, 0xff323c3c` at the panel's entry feeds the game's own target clear; its immediate
+        // is the plate colour, so patching those four bytes is the whole fix.
+        assert_eq!(PANEL_CLEAR_INSTRUCTION_SITE, 0x1_402f_dffd);
+        assert_eq!(PANEL_CLEAR_INSTRUCTION_SITE + 2, PANEL_CLEAR_COLOUR_SITE);
+        assert_eq!(
+            &PANEL_CLEAR_INSTRUCTION[2..],
+            &PANEL_CLEAR_COLOUR_VANILLA,
+            "the patched bytes are the instruction's immediate, in ARGB order"
         );
-        assert!(
-            (needle_rotation(&R150, -1.0).to_degrees() - (R150.start_degrees - 180.0)).abs() < 1e-3
-        );
-        assert!(
-            (needle_rotation(&R150, f32::NAN).to_degrees() - (R150.start_degrees - 180.0)).abs()
-                < 1e-3
-        );
+        assert_eq!(PANEL_CLEAR_COLOUR_VANILLA, [0x3c, 0x3c, 0x32, 0xff]);
+        assert_eq!(PANEL_CLEAR_COLOUR_TRANSPARENT, [0x00; 4]);
+        assert_eq!(&PANEL_CLEAR_INSTRUCTION[..2], &[0x41, 0xb8]);
+        assert_eq!(&PANEL_CLEAR_INSTRUCTION_PATCHED[..2], &[0x41, 0xb8]);
     }
 
     #[test]

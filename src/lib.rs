@@ -1,29 +1,38 @@
 //! HighFleet Steam 1.163 - **pre-release HUD**.
 //!
-//! The pre-release builds drew a cockpit dashboard around the battle ship panel: a 547 x 402 frame
-//! with the ship screen, a missile-alert plaque, and four live dials (R-150 thrust, altitude, engine
-//! temperature, fuel). The artwork and the gauge machinery are still in 1.163, but the frame itself
-//! was dropped from the code - no executable string references `avion_main`.
+//! The pre-release builds drew a cockpit dashboard around the battle ship panel. Two of them are
+//! reconstructed here, selected by `dashboard` in the config:
 //!
-//! This mod draws that frame around the ordinary battle ship panel and drives its needles:
+//! * `small` (default) - the later cockpit: a 547 x 402 frame with the ship screen, a missile-alert
+//!   plaque and four live dials (R-150 thrust, altitude, engine temperature, fuel). Its artwork and
+//!   gauge machinery are still in 1.163, but the frame itself was dropped from the code - no
+//!   executable string references `avion_main`.
+//! * `large` - the earlier cockpit: a 1060 x 338 frame at the bottom-left with РАСХОД, altitude,
+//!   engine temperature, MW and fuel dials, four gun gauges (the two fire groups' magazines and
+//!   special ammo) and five lamps. None of its artwork ships, so it is shipped as
+//!   `Media/Tex/Midground6.png` (declared by `Media/Tex/Midground6.res`, a file `media.res` already
+//!   includes but vanilla leaves out).
+//! * `vanilla` - nothing is drawn and no hook is installed: the battle HUD stays stock.
 //!
-//! * the left battle ship panel blit (`0x1403090fc`), which only runs when the game actually drew
-//!   the panel, so the dashboard also disappears with the battle HUD;
-//! * the frame's transparent screen cut-out is exactly the vanilla 350 x 300 ship panel, so the
-//!   dashboard wraps it instead of replacing it;
-//! * four needles are rotated from live ship data (see `hud.rs` for every field).
+//! The dashboards hang off the same detour - the left battle ship panel blit (`0x1403090fc`), which
+//! only runs when the game actually drew the panel, so a dashboard also disappears with the battle
+//! HUD. Nothing else is patched for the drawing: the gauges read live creature/part fields.
 //!
 //! Config: `Modloader/config/dynamic_hud.json`.
 
 highfleet_mod_api::export_logger!();
 
+mod avion;
 mod config;
+mod example2;
+mod guns;
 mod hud;
+mod layout;
 mod mem;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use patchy::PatchSession;
+use patchy::{PatchSession, Trampoline};
 
 const IMAGE_BASE: usize = 0x1_4000_0000;
 const _: () = assert!(IMAGE_BASE == 0x140000000);
@@ -55,19 +64,182 @@ fn wait_for(address: usize, bytes: &[u8]) -> Result<(), String> {
     Err(format!("{address:#x}: {problem}; not patched"))
 }
 
-unsafe fn install() -> Result<(), String> {
-    wait_for(hud::CALL_SITE, &hud::CALL_BYTES)?;
-
+unsafe fn install(config: &config::Config) -> Result<(), String> {
     let mut session = PatchSession::new();
-    // SAFETY: the five bytes were verified above.
-    match unsafe {
-        session.detour_trampoline(hud::CALL_SITE, hud::CALL_BYTES.len(), hud::trampoline())
-    } {
-        Ok(_) => log::info!(
-            "hf_dynamic_hud: left battle panel blit hooked at {:#x}",
-            hud::CALL_SITE
-        ),
-        Err(error) => return Err(format!("panel hook not prepared: {error}")),
+
+    if config.dashboard != config::Dashboard::Vanilla {
+        wait_for(hud::CALL_SITE, &hud::CALL_BYTES)?;
+        // SAFETY: the five bytes were verified above.
+        match unsafe {
+            session.detour_trampoline(
+                hud::CALL_SITE,
+                hud::CALL_BYTES.len(),
+                hud::trampoline(config.dashboard),
+            )
+        } {
+            Ok(_) => log::info!(
+                "hf_dynamic_hud: left battle panel blit hooked at {:#x}",
+                hud::CALL_SITE
+            ),
+            Err(error) => return Err(format!("panel hook not prepared: {error}")),
+        }
+    }
+
+    if config.dashboard == config::Dashboard::Large {
+        // The target panel moves into the dashboard's own screen, so its stock blit is suppressed.
+        wait_for(hud::TARGET_CALL_SITE, &hud::TARGET_CALL_BYTES)?;
+        // SAFETY: the five bytes were verified above.
+        match unsafe {
+            session.detour_trampoline(
+                hud::TARGET_CALL_SITE,
+                hud::TARGET_CALL_BYTES.len(),
+                hud::target_trampoline(),
+            )
+        } {
+            Ok(_) => log::info!(
+                "hf_dynamic_hud: right battle panel blit hooked at {:#x} (drawn inside the frame)",
+                hud::TARGET_CALL_SITE
+            ),
+            Err(error) => return Err(format!("target panel hook not prepared: {error}")),
+        }
+
+        // The panels' backdrop is the game's **own clear** of the panel's render target
+        // (`D3DEngine_SetVertexColor`, really `ClearRenderTargetView`, with `0xff323c3c`), so the
+        // fix is four bytes of that immediate - and the noise/scanline layer that
+        // `DrawBattleShipPanel` paints over the panel is skipped.
+        if !config.xray_background {
+            if config.xray_clear.patches_the_clear() {
+                match hud::patch_panel_clear_colour() {
+                    Ok(()) => log::info!(
+                        "hf_dynamic_hud: ship-panel backdrop cleared: the game's own clear colour at \
+                         {:#x} is now transparent",
+                        hud::PANEL_CLEAR_COLOUR_SITE
+                    ),
+                    Err(error) => log::warn!("hf_dynamic_hud: {error}"),
+                }
+            } else {
+                log::info!(
+                    "hf_dynamic_hud: xray_clear 'vanilla' - the ship panels keep the game's dark \
+                     backdrop"
+                );
+            }
+
+            wait_for(hud::NOISE_SITE, &hud::NOISE_BYTES)?;
+            // SAFETY: the prologue bytes were verified above.
+            match unsafe {
+                session.detour_trampoline(
+                    hud::NOISE_SITE,
+                    hud::NOISE_BYTES.len(),
+                    hud::noise_trampoline(),
+                )
+            } {
+                Ok(_) => log::info!(
+                    "hf_dynamic_hud: ship-panel noise layer hooked at {:#x} (the windows keep only \
+                     the schematic and the text)",
+                    hud::NOISE_SITE
+                ),
+                Err(error) => return Err(format!("noise hook not prepared: {error}")),
+            }
+
+            if config.probe_draws {
+                wait_for(hud::PANEL_SITE, &hud::PANEL_BYTES)?;
+                // SAFETY: the prologue bytes were verified above.
+                match unsafe {
+                    session.detour_trampoline(
+                        hud::PANEL_SITE,
+                        hud::PANEL_BYTES.len(),
+                        hud::panel_trampoline(),
+                    )
+                } {
+                    Ok(_) => log::info!(
+                        "hf_dynamic_hud: ship-panel render hooked at {:#x} (probe only)",
+                        hud::PANEL_SITE
+                    ),
+                    Err(error) => log::warn!(
+                        "hf_dynamic_hud: panel probe hook not prepared: {error}; the dashboard runs \
+                         without it"
+                    ),
+                }
+            }
+        }
+    }
+
+    // The three in-panel composite draws of `DrawBattleShipPanel`: the one before the part loop,
+    // the one after it (the normal battle path) and the one on the empty-profile branch. They are
+    // not dashboard-specific - they change how the game draws its own ship panels, so they apply to
+    // every dashboard, `vanilla` included. `none` (the default) leaves the game's rendering alone;
+    // `both` leaves the parts with their raw textures instead of the x-ray look (see
+    // `docs/xray-raw-textures.md`), `all` additionally drops the normal battle composite.
+    for (site, address, bytes, resume) in hud::PANEL_COMPOSITE_SITES.iter() {
+        if !config.xray_skip.skips(*site) {
+            continue;
+        }
+        wait_for(*address, bytes)?;
+        // SAFETY: the call bytes were verified above.
+        match unsafe {
+            session.detour_trampoline(*address, bytes.len(), hud::skip_trampoline(*resume))
+        } {
+            Ok(_) => {
+                log::info!("hf_dynamic_hud: ship-panel composite {site:?} skipped at {address:#x}")
+            }
+            Err(error) => return Err(format!("panel composite skip not prepared: {error}")),
+        }
+    }
+
+    // The probes are a diagnostic for `verbose_logging`; a quiet run of the same configuration has
+    // nothing to install at all.
+    if config.xray_skip == config::XraySkip::None
+        && config.dashboard == config::Dashboard::Vanilla
+        && !config.verbose_logging
+    {
+        log::info!("hf_dynamic_hud: nothing to install for this configuration");
+        return Ok(());
+    }
+
+    // Diagnostic: log every sprite big enough to be a full-panel plate, so a panel's draws can be
+    // named from a play log instead of guessed at. Opt-in (`probe_draws`) and non-fatal - it hooks
+    // two hot renderer functions, so a probe must never cost the mod.
+    if config.probe_draws {
+        let probes: [(&str, usize, &[u8], Trampoline); 3] = [
+            (
+                "big-quad",
+                hud::QUAD_PROBE_SITE,
+                &hud::QUAD_PROBE_BYTES,
+                hud::quad_probe_trampoline(),
+            ),
+            (
+                "one-vertex",
+                hud::VERTEX_ONE_SITE,
+                &hud::VERTEX_ONE_BYTES,
+                hud::vertex_one_trampoline(),
+            ),
+            (
+                "one-vertex-to-default",
+                hud::VERTEX_TARGET_SITE,
+                &hud::VERTEX_TARGET_BYTES,
+                hud::vertex_target_trampoline(),
+            ),
+        ];
+        for (label, address, bytes, trampoline) in probes {
+            match wait_for(address, bytes) {
+                Ok(()) => {
+                    // SAFETY: the stolen instructions were verified above.
+                    match unsafe { session.detour_trampoline(address, bytes.len(), trampoline) } {
+                        Ok(_) => log::info!(
+                            "hf_dynamic_hud: {label} probe installed at {address:#x} \
+                             (verbose_logging)"
+                        ),
+                        Err(error) => log::warn!(
+                            "hf_dynamic_hud: {label} probe not prepared: {error}; the dashboard \
+                             runs without it"
+                        ),
+                    }
+                }
+                Err(error) => log::warn!(
+                    "hf_dynamic_hud: {label} probe skipped: {error}; the dashboard runs without it"
+                ),
+            }
+        }
     }
 
     // SAFETY: the sites were verified above; the session installs as one batch.
@@ -136,29 +308,69 @@ unsafe extern "C" fn init() -> bool {
     for (key, _) in &config.unknown {
         log::warn!(
             "hf_dynamic_hud: ignoring unknown config key '{key}' - valid keys: enabled, \
-             engine_temp_max, afterburner_multiplier, frame_offset_x, frame_offset_y, \
-             verbose_logging"
+             dashboard, engine_temp_max, afterburner_multiplier, frame_offset_x, frame_offset_y, \
+             xray_background, xray_skip, xray_clear, verbose_logging, probe_draws, small, large"
         );
     }
     if !config.enabled {
         log::info!("hf_dynamic_hud: disabled in {}", config::PATH);
         return true;
     }
+    if config.xray_skip.skips_mid() && config.dashboard != config::Dashboard::Large {
+        log::warn!(
+            "hf_dynamic_hud: xray_skip '{}' drops the game's own panel composite, and the '{}' \
+             dashboard does not draw the ship panels itself - the stock panels will be missing",
+            config.xray_skip.name(),
+            config.dashboard.name()
+        );
+    }
+    if config.xray_skip.skips_mid() && !config.xray_background {
+        log::info!(
+            "hf_dynamic_hud: xray_skip '{}' also drops the composite of a normal battle, so the \
+             game no longer blits either ship panel - the 'large' dashboard draws both itself",
+            config.xray_skip.name()
+        );
+    }
+    if config.dashboard == config::Dashboard::Vanilla {
+        if config.xray_skip == config::XraySkip::None {
+            log::info!(
+                "hf_dynamic_hud: dashboard 'vanilla' - nothing drawn, no hook installed, the battle \
+                 HUD stays stock"
+            );
+            return true;
+        }
+        log::info!(
+            "hf_dynamic_hud: dashboard 'vanilla' with composite skip '{}' - only the ship-panel \
+             draws are patched",
+            config.xray_skip.name()
+        );
+    }
     if INSTALLED.load(Ordering::Relaxed) {
         return true;
     }
     log::info!(
-        "hf_dynamic_hud: engine temp full scale {:.0}, afterburner x{:.2}, frame offset ({:.0}, {:.0}), \
+        "hf_dynamic_hud: dashboard '{}', engine temp full scale {:.0}, afterburner x{:.2}, frame \
+         offset ({:.0}, {:.0}), x-ray panel backdrop {}, composite skip {}, panel clear {}, \
          verbose={}",
+        config.dashboard.name(),
         config.engine_temp_max,
         config.afterburner_multiplier,
         config.frame_offset_x,
         config.frame_offset_y,
+        if config.xray_background { "on" } else { "off" },
+        config.xray_skip.name(),
+        config.xray_clear.name(),
         config.verbose_logging
     );
+    if config.probe_draws {
+        log::info!(
+            "hf_dynamic_hud: probe_draws is on - the draw diagnostics hook two renderer functions \
+             and will write a lot of lines; turn it off for normal play"
+        );
+    }
     config::install(config);
 
-    match unsafe { install() } {
+    match unsafe { install(config::get()) } {
         Ok(()) => {
             INSTALLED.store(true, Ordering::Relaxed);
             log::info!("hf_dynamic_hud: installed; the pre-release dashboard is back");

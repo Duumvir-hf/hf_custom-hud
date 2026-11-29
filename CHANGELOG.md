@@ -1,28 +1,367 @@
 # Changelog
 
-## 1.0.0 — 2026-11-28
+## 1.4.1 - 2026-11-29
 
-First public release, MIT © 2026 Duumvir-hf.
-The pre-release cockpit dashboard, restored and verified in play: the 547 × 402 `avion_main` frame
-around the battle ship panel, its transparent screen cut-out showing the vanilla panel, and four
-needles driven from live ship data (R-150 thrust, altitude, average engine temperature, fuel).
+**The lower pair of gun gauges now shows the current ammo pool, with no attempt to classify the ammo.**
+Fixes the 1.4.0 gauge reading "full" while a bought pool was being fired.
 
-Behaviour as the internal 0.3.1 build; the crate, DLL and config were renamed from `hf_prehud` /
-`prehud.json` for the public name. `verbose_logging` ships `false`.
+* **What 1.4.0 got wrong:** it assumed the gun's *other* ammo slot (`+0x854`/`+0x85c`) was the special
+  pool. In the first play check the bought shells were the **current** type (`+0x850` = 17) while the
+  other slot held the free base issue (`+0x854` = 3, **9999** rounds minted by
+  `InitBattleGunAmmoReserves`), so the gauge read 9999/9999 as the real pool emptied.
+* **The rule now** (user's): show whatever ammo the guns are holding - `reserve + loaded` at
+  `+0x858`/`+0x860` - over the largest count that pool has had in this battle. Plain HE is issued 9999
+  rounds, so its needle sits at the top of the dial and consumption is not perceptible; a bought type
+  is a small pool, so every shot walks the needle down. Switching ammo simply changes which pool is
+  shown, and the capacity is remembered per gun **and ammo index**, so switching back does not reset it.
+* **`source` renamed** `"special"` -> `"ammo"` (the ammo table/price code added while investigating is
+  gone again). The blinker under an ammo gauge still lights below 20 %.
+* Per-gun verbose log is now two lines: `current ammo index N: X left of Y issued`, then the magazine
+  line (size, loaded, timers), so a wrong field is visible in one battle.
+* Built 2026-11-29: 50 tests, `cargo fmt` clean, DLL
+  `589C57689998C39AAF54F2794F914B6E17479F1E23EAA12C093F8D295512265C` (523 264 B), shipped config
+  `FA0F37B5C2D762071EE99F45BADEF834EA3F5B9D3753CB70F09D58DEBB293AA4`. Installed in the test build
+  (`large`, verbose).
+* **Released 2026-11-30** as `hf_custom-hud` in
+  https://github.com/Duumvir-hf/hf_custom-hud (MIT, tag `v1.4.1`, zip `hf_custom-hud-v1.4.1.zip`).
+  Play verdict before the release: "seems to work jankily, but it's good enough, don't change it" -
+  the ammo needle is not smoothed the way the user would like while the game rotates the pools, and
+  he chose to ship as is instead of tuning it further.
 
-* The frame draws with **alpha blending** (`sprite +0x168 = 0x12`).
-  The battle ship panels use the additive `0x10` by design, which is why copying their setup makes a
-  sprite see-through over the terrain [docs/DESIGN.md](docs/DESIGN.md).
-* The `ShaderDefault` effect is swapped in for the dashboard's batch and released to flush it; the
-  previous effect and depth selector are restored afterwards.
-* Version tolerance: a loader that reports `Unknown version` (the experimental Modloader cannot
-  identify a repacked executable) warns and continues, because the patch site is byte-checked.
+## 1.4.0 - 2026-11-29
 
-Artifacts (built 2026-11-28):
+**The four `large` gauges under the frame stop showing the engine bank split and show the ship's guns
+instead; every needle now glides on a 0.1 s smoothing.** Not verified in play yet.
+
+* **Upper pair = the two fire groups' magazines** (left mouse button, right mouse button): rounds
+  loaded over the magazine size, read from the group's gun list (`+0x13a8` / `+0x13c0`), the loaded
+  count `+0x860` and the magazine size `Stats +0x148`. `-90°` is empty, `+90°` full. The needle also
+  shows the round being loaded: the reload timer (`+0x864`) over one round's `load_time / magazine`
+  is exactly the fraction of the next round that is in the gun, so a burst empties the dial and the
+  reload climbs it back instead of stepping.
+* **Lower pair = the two groups' special ammo**: the gun's second ammo type (`+0x854`) and its reserve
+  (`+0x85c`, the pool the pre-combat `AMMO_SELECT2` picker funds), over what that pool held when the
+  battle started. A group whose two ammo slots hold the same round has no special ammo and sits
+  pinned left. The list is summed per group, so several guns of different types still mean one gauge.
+* **Blinkers:** the one under a magazine gauge lights while that group is reloading, the one under a
+  special gauge while the pool is below 20 %.
+* **`needle_smoothing_seconds`** (default `0.1`): every needle, the four ship dials included, moves
+  through one shared helper, `value += (target - value) * (1 - exp(-dt / tau))`, on the game clock
+  (frozen by pause). One clock reading per frame, so the first gauge cannot eat the step. `0` snaps.
+* **The two `Engine_ApplyThrustForce` detours are gone**, along with the thrust-block recording, its
+  statics and their tests: the mod now patches nothing but the battle panel blits. The RASHOD dial
+  keeps reading the bank totals, which never needed a hook.
+* Config: `large.engine_dials` is replaced by `large.gun_dials` (`draw`, `lamp_size`, four `gauges`
+  with `draw`/`source`/`group`/geometry/`lamp`). Old configs fall back to the defaults for the
+  missing section; the shipped template documents the new one.
+* Tests: 49 (was 41) - the reload-progress fractions (0/25/50/100 %), the per-round load time,
+  the special-capacity memory, and the glide converging identically at 60 and 144 fps.
+* Built 2026-11-29: `cargo fmt` clean, DLL
+  `4CF5AC002F6F1FC19C0A8C951854A28D37AEAA3ACAD4D2E626356863D36376D0` (523 264 B), shipped config
+  `8B71DEDFB4380517995492B25762F98D2855FAA67205B70EF8F52C2B6DC5F63E`. Installed in the test build
+  (`dashboard: "large"`, `verbose_logging: true`, per-gun readings logged once).
+
+## 1.3.0 - 2026-11-29
+
+**Every gauge is now a config value: a whole cockpit can be built from `dynamic_hud.json` alone, with
+no Rust and no rebuild.** The defaults are the 1.2.0 numbers, so an untouched config draws exactly
+what it drew before.
+
+* **New `small` and `large` sections** describe both dashboards completely: the frame sprite (and
+  whether it is drawn), its position, its screen cut-out / the ship-panel windows, every dial's pivot
+  and needle sweep and needle sprite and scale, the four engine dials and their blinkers, and the
+  lamps with their sprite, art size and colour.
+* **Art sizes are read from the sprite** (`+0x188`/`+0x18c`) and **the frame's hotspot from the art
+  itself** (`+0x198`/`+0x19c`), so `hotspot` and `lamps.art_size` can stay `null` and any frame or
+  lamp art works - no matching constant.
+* **`draw` per gauge**: frame, all four dials, the engine-dial group and each of its four dials, and
+  each lamp. A layout can be a subset of the shipped one.
+* **Sprite names are read at runtime** and cached (`avion_arrow_01..09`, `fire`, `avion_main`,
+  `example2_panel`, ...); a wrong name logs once and skips only that gauge instead of disabling the
+  whole dashboard.
+* **A dial object has to be complete**, and unknown keys inside a layout are rejected: a typo is a
+  parse error with the offending key in the log (the mod then keeps the defaults) instead of a
+  silently invisible gauge. Numbers are still taken as written - only a non-finite value falls back.
+* Internal only: the needle maths (`dial.rotation`, `engine_dials.angle`), the panel fit and the
+  colour parser moved into the new `layout.rs` with 13 tests. No hook, byte or draw-order change.
+* Built 2026-11-29: 41 tests, `cargo fmt` clean, DLL
+  `AADEA781E8B829EF0DB937F05AF0D68709453C6E4CB164B21E2980D6B5735756` (503 808 B), shipped config
+  `80AB4B346614F74B22A8539CDC6C64813A6262A5B7A35E5B9B5CADBC0FFF3211`.
+* **Verified in play (2026-11-29):** with `large.dials.thrust.x = 94` instead of `74`, the user saw
+  the РАСХОД needle moved to the right as the config asked - so the layout really comes from the
+  file. The test value is restored in the test install; the shipped default never left `74`.
+  Not yet checked on screen: whether `74` itself is exactly on the art's centre mark (see below).
+
+## 1.2.0 - 2026-11-29
+
+**The x-ray windows no longer cover the frame art.** Verified in play: "the panels are now gone".
+
+* **The backdrop was the game's own clear.** `D3DEngine_SetVertexColor` (`0x1400837a0`) is really
+  `D3DEngine_ClearTarget(engine, target, argb)` - it calls
+  `ID3D11DeviceContext::ClearRenderTargetView` (vtable `+0x190`, three above the
+  `ClearDepthStencilView` that `Gfx_ClearDepthBuffer` uses) with the view at `target + 0x58`.
+  `DrawBattleShipPanel` calls it once at its entry with `0xff323c3c` - the blue-grey plate, which is
+  why it measured `(50, 60, 60)` with every atlas blank and why no draw, composite, noise layer or
+  stale-target theory ever matched: it is a clear, not a draw.
+* **The fix is four bytes:** the immediate of `MOV R8D, 0xff323c3c` at `0x1402fdffd` becomes zero, so
+  the panel is cleared to transparent black and its target holds only the schematic and the text.
+  Verified against the binary, applied after the full six-byte instruction matches, retried while the
+  Steam build unpacks.
+* **`xray_clear`** (`large` only, default `"transparent"`): `"vanilla"` leaves the game's dark plate.
+* **Deleted:** the 1.1.4 draw-based clear and the 1.1.10/1.1.11 `ClearRenderTargetView` code - wrong
+  view offset (`+8` instead of `+0x58`) and, worse, the wrong object: the device context is at
+  `engine + 0x20`, while reading `HGE + 0x20` lands on the `ID3D11Device` at `engine + 0x18` and
+  crashed the game in 1.1.10. The mod now makes no Direct3D calls at all.
+* **`probe_draws`** (default `false`): the 1.1.8/1.1.9 draw diagnostics moved behind their own key, so
+  a normal `verbose_logging` run installs no extra hooks instead of two hot renderer functions.
+  They are what proved "no draw paints the plate" and stay available for the next hunt.
+
+## 1.1.12 - 2026-11-29
+
+The panel's backdrop is the game's own `ClearRenderTargetView` of the panel target, so the mod stops
+clearing anything itself and repoints that clear's colour instead (the mechanics are described under
+1.2.0). This entry was never played on its own: 1.2.0 is the build that was verified.
+
+## 1.1.11 - 2026-11-29
+
+Fixes the 1.1.10 crash before it was ever played safely: the clear used the device, not the device
+context. Superseded by 1.1.12/1.2.0.
+
+## 1.1.10 - 2026-11-29
+
+**Crashed on entering battle** (user report). It called `ClearRenderTargetView` on the
+`ID3D11Device` instead of the device context (see 1.2.0), with the view read from `surface + 8`
+instead of `surface + 0x58`.
+
+## 1.1.9 - 2026-11-29
+
+The panel's target is cleared **for real** this time, through Direct3D.
+
+* **The 1.1.9 play log closes the case:** inside a live panel render the only draws are the panel's
+  clear, its `pre` composite and the part markers (`art 70x70` / `100x100`, `blend 0x6`) - **no quad
+  and no one-vertex draw paints a plate**. Since `xray_skip: "all"` still showed the backdrop while
+  no composite drew a panel to the screen at all, the backdrop is simply **stale content in the
+  panel's render target**: the 1.1.4 clear never took effect.
+* **Why it never worked:** it drew the surface's own quad with a `ZERO`/`ZERO` blend descriptor and
+  relied on the panel's target being the currently bound one; `Render_SetRasterizerState`
+  (`0x1400863c0`) also early-returns when the six blend fields it caches look unchanged. Either way
+  nothing was written.
+* **The fix:** `ID3D11DeviceContext::ClearRenderTargetView`. `Gfx_ClearDepthBuffer` (`0x140083760`)
+  calls `context->ClearDepthStencilView(hge + 0x20 context, target + 8 view, ...)`, so the context is
+  at `HGE + 0x20`, a target record keeps its view at `+8`, and `ClearRenderTargetView` is the slot
+  three above `ClearDepthStencilView` (`0x190` vs `0x1a8`). The panel is cleared to transparent black
+  at its entry; the game then draws only the schematic and the text into it.
+* **Safety:** the view pointer is only used when it and its vtable are readable, 8-byte aligned,
+  outside the game image and in the same module as the depth record's view (the one the game clears
+  itself). Otherwise the old draw-based clear runs instead, and a play log line names the view it
+  used.
+
+## 1.1.9 - 2026-11-29
+
+The probe now looks at a real battle instead of the pre-battle screen, and `xray_skip: "all"` is
+documented as a dead end.
+
+* **Play check of 1.1.8 (user, 2026-11-29):** with `xray_skip: "all"` the panels show their **raw part
+  textures plus the damage overlay** and the **backdrop is still there**, and the panel text
+  (`TADS`, the expendables, `FUEL`, `EVAC`, `FSS`) ends up **tiny in the target's top-left corner**.
+  Two conclusions: the backdrop is *inside* the panel's render target (with every composite skipped,
+  nothing draws a panel to the screen any more, yet our own composite still shows the plate), and
+  **`mid` must never be skipped** - it also sets the coordinate space the panel's own text is drawn
+  in. `"all"` therefore stays a diagnostic value, not a fix; the shipped default is still `"none"`.
+* **The 1.1.8 probe proved three things** (log `Highfleetcracked_2026-11-29_08-13-00.log`): the noise
+  gate is called with `350 x 300` and nothing else, so 1.1.3's skip really is the ship panel; our own
+  clear runs as the first draw of every panel render (`DrawVertices1ToTarget(engine, surface, 0)`);
+  and the one-vertex draws right after a panel are the panel's clear, the sky layers and the panel
+  text - no colour plate among them.
+* **Probe fixed:** the 300-line budget was exhausted by `art 1300x236` sky quads in the pre-battle
+  screen, so nothing from a battle was logged. The window now opens on the first ship-panel render
+  **after frame 90** (for two panels), logs the **first 25 quads whatever their size** (a plate drawn
+  from a small stretched sprite still shows) and then only quads whose artwork is at least 100 px a
+  side, 120 lines per window.
+
+## 1.1.8 - 2026-11-29
+
+The third composite is reachable, and the panels' backdrop gets a diagnostic instead of a guess.
+
+* **`xray_skip` gained `"mid"` and `"all"`.** `DrawBattleShipPanel` has **three** full-panel
+  composites, not two: `pre` (`DrawVertices1` with the screen-rect shader), `mid`
+  (`DrawVertices1ToTarget`, right after the part loop - the one a normal battle actually runs) and
+  `post` (the same call on the *empty-profile* branch, i.e. dead code in a real battle). Skipping
+  `pre` + `post` therefore never touched the composite of a real battle; `"all"` does. `"both"` keeps
+  its old meaning (`pre` + `post`).
+* **The engine facts behind those three calls are corrected in `docs/DESIGN.md`:** `SubmitVertices`'s
+  second argument is the **shader**, not a render target, so `0x143a13980` is a screen-rect *shader*
+  and `engine + 0x228` really is `ShaderDefault` (as the dashboard's `begin()` already assumed). The
+  three calls are one-vertex submissions the shader expands over its own rect; none of them draws a
+  coloured plate.
+* **`verbose_logging` now installs a diagnostic** (non-fatal: a failed probe logs a warning and the
+  dashboard still runs):
+  * every sprite safe to be a full-panel plate - artwork at least 150 px on a side - is logged with
+    its position, artwork size and blend byte (hooked at `Gfx_QuadSetGeometry` `0x1401720e0`, the one
+    geometry builder both `Gfx_QuadRenderEx` and the panel's part markers go through);
+  * the **one-vertex** draws of `0x1400834e0` / `0x1400835a0` are logged, but only for the dozen
+    draws right after a ship panel starts rendering, so the panel's own composites are visible in the
+    log instead of every overlay in the renderer;
+  * the noise gate logs each distinct `(width, height)` it is called with, once, which proves which
+    calls the 1.1.3 skip really sees.
+
+## 1.1.7 - 2026-11-29
+
+`xray_skip` covers every dashboard, and it is off by default.
+
+* The key now **applies to `small` and `vanilla` as well as `large`**: it patches the ship panel's own
+  two in-panel composite draws, which are not dashboard-specific. With `dashboard: "vanilla"` and a
+  non-`none` value the mod installs *only* those two patches and draws nothing.
+* Default is **`"none"`** - the game's own rendering, no skipped draws, x-ray look intact.
+* `"both"` is what produced 1.1.5's raw-texture + damage-overlay look; the single values stay as the
+  experiment they were (see `docs/xray-raw-textures.md`).
+* The freshly-spawned enemy appearing inside the target window for a second or two is **vanilla
+  behaviour**, not something this mod does - the earlier note that the pre draw "copies the screen"
+  was wrong and is corrected in the docs.
+
+## 1.1.6 - 2026-11-29
+
+The panel's two in-panel composite draws become a switch, because they are what decides the panel's
+look.
+
+* **`xray_skip`** (`large` only): `"pre"` (default), `"post"`, `"both"` or `"none"` - which of the
+  panel's own two composite draws stay switched off. Skipping the **post** pass drops the x-ray look
+  and leaves the parts with their raw textures plus the red damage overlay; that look is documented in
+  `docs/xray-raw-textures.md` (it is a bug for now, a feature candidate later). The default skips only
+  the **pre** pass, which is the one that copies the screen - the frame as it stood, background and
+  any enemy in view - into the panel's target.
+* The dead-target window fix from 1.1.5 stays.
+
+## 1.1.5 - 2026-11-29
+
+Two fixes for the x-ray windows.
+
+* **The backdrop is the screen.** A freshly spawned enemy appearing inside the target window, "as it
+  is in the world, with raw part textures and a bit of its surroundings", identified it: inside
+  `DrawBattleShipPanel` the panel's own surface is drawn over the whole target twice - `CALL
+  D3DEngine_DrawVertices1` at `0x1402fe1e0` and `CALL D3DEngine_DrawVertices1ToTarget` at
+  `0x140300323` - and what the target held at that moment is the frame, so the panel's "backdrop" is a
+  copy of the screen. The dashboard composites the panel itself, so both calls are now skipped when
+  `xray_background` is `false`; the panel's target is still cleared at the function's entry.
+* **A dead target no longer keeps its window.** The target panel's blit only runs while the battle has
+  a target, and the dashboard kept drawing the last recorded sprite forever, so a destroyed target
+  stayed in the frame. Recorded sprites now expire after two frames, and the window empties exactly
+  when vanilla's bottom-right panel would.
+
+## 1.1.4 - 2026-11-29
+
+The x-ray windows lose their backdrop for real this time: the panels' render target is cleared.
+
+* `DrawBattleShipPanel` never clears its 350 x 300 colour target, and its first act is to draw that
+  target back over itself, so the first content a panel ever had stayed there for the whole battle -
+  which is the plate the windows showed (it survived 1.1.3's noise removal, which only proves it is
+  not the noise layer).
+* The mod now detours the function's entry (`0x1402fde80`, seven bytes: `MOV RAX,RSP` +
+  `MOV [RAX+0x18],RBX`, resume `0x1402fde87`) and clears the target to transparent black before the
+  game draws anything: it copies the engine's blend descriptor, rewrites `SrcBlend`/`DestBlend`/
+  `SrcBlendAlpha`/`DestBlendAlpha` to `D3D11_BLEND_ZERO`, applies it with the engine's own applier
+  (`0x1400863c0`), draws the surface's own quad over the whole target
+  (`D3DEngine_DrawVertices1ToTarget` `0x1400835a0`) and restores the descriptor. No raw D3D vtable
+  slot is involved.
+* `SUB RSP,8` around the `preserved_call`, because a function entry is 8 mod 16.
+
+## 1.1.3 - 2026-11-29
+
+The x-ray windows lose their backdrop and their scanlines: they now show the ship schematic and its
+text over the frame art, nothing else.
+
+* `DrawNoiseHudOverlay` (`0x1402f7f00`) paints the panel's own backdrop: `noise_01` (a 350 x 315
+  plate, the whole panel) plus `noise_strip_01/02/03` - the scanlines. Its first seven prologue bytes
+  (`MOV RAX,RSP` + `MOV [RAX+8],RBX`, resume `0x1402f7f07`) are now a trampoline that asks a gate
+  with the call's `(width, height)`: the ship panel's own call (height 300) returns straight to the
+  caller, everything else - the map screen's `displayShortage` call, height 197 - runs the original.
+* Verified on the way: those scanlines are **atlas sprites**, not a shader (`Media/Tex/Midground4`
+  rect `3,3765,350,315` plus the `noise_strip_*` strips in `Midground1`/`Midground4`, all dark blue
+  at 8-12 % alpha). The panel path draws them through `ShaderDefault` with no extra shader stage.
+* Installed only in `large` mode and only while `xray_background` is `false`; `true` keeps the
+  vanilla panel, noise included.
+
+## 1.1.2 - 2026-11-29
+
+**The translucent HUD is fixed** - the frame (and, with 1.1.1, the panels) was never being alpha
+blended: one quad per transition was drawn with the engine's *screen* blend.
+
+* `Render_SetBlendState` (`0x140086500`) treats **bit 4** of a sprite's blend byte as a latch, not as
+  a mode: when a quad asks for bit 4 and the previous quad did not, it saves the blend descriptor,
+  binds a special `SrcBlend INV_DEST_COLOR / DestBlend ONE` variant (i.e. `dst + src*(1-dst)`) and
+  writes it into the live descriptor; only the *next* call restores the saved one. Exactly one quad
+  per such transition is therefore screen-blended.
+* In `small` mode the stock panel blit (`0x10`, emitted by the trampoline) eats that transition, which
+  is why v1.0.0 was opaque. `large` skips the blit, so the **frame** was the first bit-4 quad after
+  the battle pass and came out translucent - the defect reported twice.
+* The dashboards now draw `0x02` (plain alpha blending) and `0x00` (plain additive) and leave bit 4
+  clear everywhere, so no quad is ever screen-blended and the latch is never armed by the mod.
+
+No layout, art or config change beyond the `xray_background` default of 1.1.1.
+
+## 1.1.1 - 2026-11-29
+
+The x-ray windows stop covering the frame art.
+
+* New `xray_background` key (default `false`), `large` only. The two ship panels are the game's
+  350 x 300 ship-panel render targets, and the game composites them **additively** (`0x10`): they add
+  their bright content to the battlefield instead of painting over it. The dashboard now does the
+  same, in its second (lamp) pass, so a window shows the frame art's own screen with only the ship
+  schematic and its text added. `"xray_background": true` brings the old opaque composite back
+  (`0x12`, the panel's dark backdrop over the art).
+* No gameplay or engine change: the same hook sites, the same art, the same layout. `small` is
+  untouched (it uses the game's own blit at its own blend).
+
+## 1.1.0 - 2026-11-29
+
+The **second dashboard**: the earlier pre-release cockpit (the older video's layout), selectable with
+the new `dashboard` config key:
+
+| value | result |
+|---|---|
+| `"small"` (default) | the `avion_main` frame of 1.0.0, unchanged |
+| `"large"` | the 1060 × 338 frame at the bottom-left: РАСХОД, altitude, engine temperature, fuel (on the dial the art labels MW) and four per-engine dials (gimballed vs static, split per thrust bank) with boost blinkers, the overheat, fire and «ЗАРЯД» lamps, the player's own x-ray in the 210 × 210 window at the frame's left, and the **target's** x-ray moved out of the bottom-right corner into the frame's central screen |
+| `"vanilla"` | nothing is drawn and no hook is installed — the battle HUD stays stock |
+
+In `large` mode both ship panels are drawn **over** the frame art (as the game's own level-data HUD
+screens are) and scaled uniformly to fit their windows; the stock blits are suppressed by two hooks —
+the left panel (`0x1403090fc`) and the right/target panel (`0x140309151`).
+
+* The `large` artwork is not in the game files, so it ships as `Media/Tex/Midground6.png` plus
+  `Media/Tex/Midground6.res`. `Media/media.res` already includes that `.res` path and vanilla leaves
+  the file out, so installing it needs no edit to any game file.
+* **The PNG must be a 4096 × 4096 atlas** with the 1060 × 338 frame at 1:1 in its top-left corner.
+  Every `Media/Tex/*.png` is folded into the game's texture-slice array at that size; a bare
+  1060 × 338 PNG (the first two builds) is resampled into a 4096² slice, so the sprite reported
+  4096 × 4096, its rect became UV `1060/4096 × 338/4096`, and the frame drew as a magnified crop of
+  its own corner.
+* Two new hooks, only installed in `large` mode: the `ADDSS`/`MOVSS` bank-sum pair inside
+  `Engine_ApplyThrustForce` (`0x140029ab9` bank 1, `0x140029ad1` bank 2). The trampoline stores the
+  sum exactly as vanilla does and records the force, so each bank's gimballed/static split is exact.
+  An engine is gimballed when it owns its own b2 body (`+0x178`), and its bank comes from its
+  command list (`+0x370`: 0x66 / 0x67).
+* Lamps: the fire lamp reads the game's own on-fire byte (`ship +0x1658`); «ЗАРЯД» lights while a gun's
+  reload timer (`+0x864`) is draining; the temperature lamp is the hottest engine against
+  `engine_temp_max`; the engine-block lamps light while a block exceeds its non-boost maximum. They
+  are drawn in a **second `ShaderDefault` pass**, because the blend state is bound *before* the
+  vertices are emitted and the batch is flushed later: mixing the additive lamp quads into the
+  opaque batch turned the frame and the needles additive ("the HUD is translucent" of the third play
+  check).
+* The `large` frame is drawn by the art's **centre** (`hotspot = 530,169`): the resource parser
+  replaces a `hotspot = 0,0` with the rect's centre, and no vanilla resource uses a zero hotspot, so
+  a zero hotspot silently shifted the whole frame by half its size.
+* Unknown `dashboard` values are rejected by the config parser instead of silently drawing the wrong
+  frame.
+
+Artifacts (built 2026-11-29):
 
 | file | sha256 |
 |---|---|
-| `Modloader/mods/hf_dynamic_hud.dll` (348 672 B) | `E437C5D22BF4D0BFD5B50BA5F87F711553C599D9911AE1390A8B02A2BA54044E` |
-| `Modloader/config/dynamic_hud.json` | `2E984C7F2237288C7E9BC8F33E7C8EE17C6F630CAF7BC8C1B99458FBA01DD01C` |
+| `Modloader/mods/hf_dynamic_hud.dll` (365 568 B) | `60F50A90A7378E016E1D23CB45469C177E65E64AF57EA185A06683AF6128A897` |
+| `Modloader/config/dynamic_hud.json` | `06484BE99F94D957E9A73307123EBB69DD10DB16D7DA0DB53B9DCEC9DB234E65` |
+| `Media/Tex/Midground6.png` (632 867 B) | `732679766A2563D42811B18E2F44B5EFCBE183C4FC32426A930B11083DD5FE4E` |
+| `Media/Tex/Midground6.res` | `095EFC0DAA67AB6F8661C700DB463E4E0D0359E28562D592BA7E1F75022D0F77` |
 
-15 unit tests.
+30 unit tests. Not yet verified in play.
+
+## 1.0.0 — 2026-11-28

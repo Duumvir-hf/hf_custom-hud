@@ -4,6 +4,10 @@ Everything here was read in the unpacked Steam 1.163 executable (image base `0x1
 observed in play. The Ghidra-era names quoted below are the ones the workspace notes use; several
 of the `Render_*` names in the database are misleading and are corrected here.
 
+Two dashboards are built from the same plumbing; §1-§6 describe the `small` one (the `avion_main`
+frame, released v1.0.0) and §7 the `large` one. `dashboard = "vanilla"` installs no hook at all, so
+the battle HUD is stock.
+
 ## 1. The artwork
 
 The pre-release cockpit art is still shipped in `Media/Tex/Midground4.png` and declared in
@@ -96,15 +100,34 @@ DestBlend = (flags & 2 | 1) * 2;   /* 2 = ONE (additive), 6 = INV_SRC_ALPHA (alp
 
 The descriptor itself is ordinary alpha blending (`SrcBlend 5 SRC_ALPHA`, `DestBlend 6
 INV_SRC_ALPHA`, `BlendOp 1 ADD`, `SrcBlendAlpha 2 ONE`, `DestBlendAlpha 1 ZERO`, mask `0x0f`).
-Bits 0 and 4 do something else: bit 0 selects the additive pixel-shader technique, bit 4 selects the
-HUD's overlay composite variant.
+Bit 0 selects the additive pixel-shader technique. **Bit 4 is a latch, not a mode** (found
+2026-11-29, the `large` frame's translucency):
+
+```c
+if ((flags & 0x10) && !(engine->last_flags & 0x10)) {      /* armed only on the transition */
+    save(engine->descriptor);                               /* -> DAT_1403ef140 */
+    special.src = 10 /* INV_DEST_COLOR */; special.dest = 1 /* ONE */;
+    apply(special);                                         /* writes it into engine + 0x7c */
+    latch = 1;
+} else {                                                    /* every other quad */
+    if (latch) { apply(saved); latch = 0; }                  /* undo it first */
+    ... rewrite DestBlend and apply ...
+}
+```
+
+So the **first** quad that asks for bit 4 after any quad without it is drawn with
+`dst + src × (1 − dst)` — a screen blend, which reads as "translucent" — and the next quad restores
+the descriptor. The stock panel blit (`0x10`) normally eats that transition; a dashboard that skips
+the blit (the `large` frame) eats it itself. The mod therefore draws **`0x02`** (plain alpha) and
+`0x00` (plain additive) and leaves bit 4 clear everywhere.
 
 The battle ship panels are set to **`0x10`** at `0x14030908d` (`MOV dword [RAX+0x168], 0x10`): bit 4
 on, bit 1 **off** — additive, translucent over the battlefield on purpose. Copying that value is the
 obvious thing to do and it makes any new HUD art a ghost over the terrain.
 
-This mod draws with **`0x12`**: bit 4 keeps the HUD's overlay/depth handling, bit 1 turns on real
-alpha blending, so the metal covers the terrain.
+This mod draws with **`0x02`**: real alpha blending (bit 1) and no latch (bit 4 clear), so the metal
+covers the terrain and no quad is ever screen-blended. `0x10`/`0x12` were used until 1.1.2, when the
+bit-4 latch above was found to be the cause of the `large` frame's translucency.
 
 Additive vs alpha can be told apart from one screenshot: fit `drawn = slope × art + offset` against
 the atlas. Additive gives a slope near 1 and an offset equal to the scene; alpha at `a` needs
@@ -144,4 +167,323 @@ scale reads 0.
   the dashboard is not drawn (never drawn through a foreign effect) and one error is logged.
 * `Effect_Release`, the previous effect and the depth selector are restored on every exit, including
   the `Drop` guard after a panic.
-* A missing sprite disables the dashboard instead of drawing garbage.
+* A sprite that cannot be loaded skips its gauge (one log line naming the animation); only a missing
+  **frame** abandons that dashboard, because every other position is relative to it.
+* Nothing but the panel blits is patched any more: 1.4.0 removed the two `Engine_ApplyThrustForce`
+  bank-store detours, so the gun gauges read creature/part fields and cannot desync the game.
+
+## 7. The `large` dashboard (phase 2, v1.1.0)
+
+The earlier pre-release cockpit. Its artwork is gone from the game, so the frame is our own texture;
+everything else is the same hook, shader and blend recipe as §2-§4.
+
+### 7.1 The texture
+
+`Media/Tex/Midground6.png` is a **4096 x 4096 atlas** with the 1060 x 338 frame at 1:1 in its
+top-left corner (the rest is fully transparent; the file is ~700 KB). That size is not optional:
+`Init_HGE` builds the game's texture-**slice array** from `Media/Tex/*.png`, and a slice is
+4096 x 4096, so any other size is resampled into that box. The first two `large` builds shipped the
+bare 1060 x 338 PNG; the sprite then came back wrapped as an array slice reporting 4096 x 4096, the
+Animation's rect turned into UV `1060/4096 x 338/4096`, and the frame drew as a magnified crop of its
+own top-left corner (the play screenshots show exactly the plate-with-screws strip of the art).
+
+`Media/Tex/Midground6.res` declares the pair:
+
+```
+Texture Midground6
+{
+ filename = Media/Tex/Midground6.png
+ resgroup = 0
+}
+Animation example2_panel
+{
+ texture = Midground6
+ rect = 0,0,1060,338
+ hotspot = 530,169
+ ...
+}
+```
+
+`Media/media.res` line 50 already says `Include Media/Tex/Midground6.res`, and vanilla ships no such
+file - the include simply fails silently today. Dropping the pair in therefore needs **no edit to a
+game file**. The file uses CRLF like every vanilla `.res`. The art is built by
+`art/build_atlas.ps1`, which places a 1060 x 338 frame at 1:1 in the 4096² canvas (and can erase the
+two panel windows for a behind-the-art draw order).
+
+**The hotspot must be the art's centre (`530,169`).** `Gfx_QuadRenderEx` places the sprite's origin
+(`sprite + 0x198`, the Animation's `hotspot`), and the resource parser replaces a `hotspot = 0,0`
+with the rect's centre - no vanilla resource uses a zero hotspot, so the zero case is untested
+engine behaviour that silently shifts the art by half its size (the first `large` build drew the
+frame 530 px left and 169 px up, which is exactly what the first play screenshot shows). The draw is
+therefore `Gfx_QuadRenderEx(sprite, frame_x + 530, frame_y + 169, 0, 1, 1)`.
+
+The frame is drawn 1:1 at `(panel_x, panel_y - 38)`: the stock panel is blitted at `(0, H - 300)` and
+the frame is 338 tall, so its top edge is 38 px above the panel's.
+
+### 7.2 The two ship-panel windows
+
+The detour at `0x1403090fc` (left panel) records the panel's position and sprite; a second detour at
+`0x140309151` (the right/target panel, `e8 6a 94 e6 ff`, resume `0x140309156`) records the target's
+sprite. Neither replays its stock blit, so the bottom-right target panel disappears and the
+dashboard draws both panels itself, **over** the frame art - the same order the game's own
+level-data HUD screens use (`m_gui` elements on a body).
+
+| window (artwork px) | contents |
+|---|---|
+| 187 x 145 at (675, 139) | the **target's** x-ray (the former bottom-right panel) |
+| 210 x 210 at (4, 124) | the **player's** own x-ray |
+
+Each panel is 350 x 300 (the game blits it at `(0, H - 300)`), so it is scaled uniformly to fit its
+window and centred: `0.483` (169 x 145) in the screen, `0.6` (210 x 180) in the left window. Because
+the panels draw over the art, the windows are **not** alpha 0 in the shipped art - the art's opaque
+dark screens show around a letterboxed panel, which reads as a bezel.
+
+`Gfx_QuadRenderEx` places the sprite's hotspot, so each draw position is
+`window top-left + (window size - drawn size) / 2 + scale * hotspot`; the hotspot is read from
+`sprite + 0x198` rather than assumed.
+
+**The panel's colour target: the game clears it, and that clear was the backdrop.** The 1.1.4 attempt
+to clear it by drawing the surface's own quad with a `ZERO`/`ZERO` blend descriptor never worked (a
+play log showed the plate surviving every skippable draw); the clear that matters is the game's own,
+described in §7.2a: `DrawBattleShipPanel`'s entry calls `D3DEngine_ClearTarget` with `0xff323c3c`, and
+the mod patches that immediate to zero (`xray_clear: "transparent"`). The old entry detour survives
+only as the `probe_draws` window.
+
+**The blend (`xray_background`).** By default the panels are drawn with plain additive blending
+(`0x00`, `DestBlend ONE`), in the second (lamp) pass, because that is what the vanilla battle HUD
+does and what a window wants: additive blending adds only what is bright on the panel, so the art's
+screen stays visible underneath. The panel's own backdrop layer is switched off at the same time (see
+below), so what remains is the schematic and the text. With `xray_background: true` the panels are
+drawn with plain alpha (`0x02`) in the opaque pass and the backdrop layer stays on, i.e. the stock
+panel as the game draws it. Bit 4 of the blend byte stays clear in both cases (see §4: it would
+screen-blend one quad per transition), and §7.5 explains why the pass matters.
+
+### 7.2a The three full-panel composites of `DrawBattleShipPanel`
+
+`DrawBattleShipPanel` draws its own 350 x 300 render target onto whatever target is bound **three**
+times, with three different engines calls and at three different points:
+
+| site | call | when |
+|---|---|---|
+| `0x1402fe1e0` (`pre`) | `DrawVertices1(engine, shader = 0x143a13980, src = panel surface, 0, 0)` | right before the part loop |
+| `0x1402fe760` (`mid`) | `DrawVertices1ToTarget(engine, src = panel surface, 0, resize = true)` | right after the part loop, before the text - **the one a normal battle runs** |
+| `0x140300323` (`post`) | the same `DrawVertices1ToTarget` | reached only from the branch whose player loop found no player at all, i.e. dead code in a real battle |
+
+The engine facts, read from the program rather than assumed (2026-11-29):
+
+* `D3DEngine_SubmitVertices` (`0x1400830f0`) submits **one vertex** and switches the engine's current
+  shader (`engine + 0x1a0`) to its **second argument** - so these are not quad draws at all, the
+  shader expands the single vertex over its own rect. Its comment "render target / shader object"
+  resolves to *shader*: `param_2 == 0` selects `engine + 0x228`, which the dashboard's
+  `DefaultShader::begin` had already identified as `ShaderDefault` (vtable `0x1403570c8`).
+* Consequently `0x143a13980` is a **screen-rect shader**, not the "pre-built full-screen quad" the
+  earlier notes assumed: the game calls its vtable slot `+0x80` with the rect `Gfx_DrawScreenRect`
+  builds from `ZOOM_LEVEL` / `TARGET_SCREEN_X_` / `TARGET_SCREEN_Y_` right before the draw.
+* `D3DEngine_DrawVertices1ToTarget`'s `resize` flag calls the default shader's own slot `+0x88` with
+  the source's `(height, width)` and then submits the source's vertex with the *default* shader.
+* `Render_SetBlendEnabled(engine, 0)` runs immediately before the `mid` call, and the pass itself
+  starts from a freshly built alpha-blend descriptor (`RenderState_ConstructorEx` `0x140082290`,
+  `Src 5 / Dest 6`).
+
+None of the three draws paints a colour: each one redraws the panel surface's own texture. That is
+why skipping `pre` + `post` (`xray_skip: "both"`) could not remove the panels' backdrop - the
+composite of a real battle is `mid`, which was never patched. `xray_skip: "all"` patches all three;
+on the `large` dashboard that only removes the game's own panel draw, because the dashboard
+composites both panels itself.
+
+**The backdrop itself: the game clears the panel target, and that is the plate.** `D3DEngine_SetVertexColor`
+(`0x1400837a0`, a misnomer carried from the pre-release build) is
+`D3DEngine_ClearTarget(engine, target, argb)`:
+
+```
+context = *(engine + 0x20)                                  // ID3D11DeviceContext; engine+0x18 is the device
+context->vtable[0x190](context, *(target + 0x58), &rgba)     // ClearRenderTargetView(rtv, colour)
+```
+
+* the slot is three above `ClearDepthStencilView` (`+0x1a8`, the one `Gfx_ClearDepthBuffer`
+  `0x140083760` calls), i.e. `ID3D11DeviceContext` indices 50..53;
+* a *colour* target record keeps its view at **`+0x58`**, while the *depth* record's view is at `+8`
+  (that is what makes `Gfx_ClearDepthBuffer` work);
+* `DrawBattleShipPanel` calls it once, at its entry (`0x1402fe00d`), with `0xff323c3c` - the plate:
+  `(50, 60, 60)`, measured exactly that with every atlas blank and `(75, 90, 90)` in play, because
+  the dark blue noise layer used to sit on top until 1.1.3.
+
+So the panel's backdrop is not a sprite, not a stale frame and not a composite - it is a clear, which
+is why the noise skip, the target clear, the composite skips and the draw probes all changed nothing.
+The fix is the immediate of `MOV R8D, 0xff323c3c` at `0x1402fdffd` (`41 b8 3c 3c 32 ff`): patched to
+zero, the game clears the panel to transparent black and the target then carries only the schematic
+and the text (`xray_clear: "transparent"`, the default; `"vanilla"` leaves the plate).
+
+**The draw diagnostic** (`probe_draws`, off by default; 1.1.8/1.1.9 shipped it under
+`verbose_logging`) logs every sprite whose artwork is at least 100 px on a side through
+`Gfx_QuadSetGeometry` `0x1401720e0` - the geometry builder both `Gfx_QuadRenderEx` and the panel's
+part markers go through - plus the one-vertex draws (`0x1400834e0`, `0x1400835a0`) for the twelve
+draws after a ship panel starts rendering. It is what proved that no draw paints the plate; note that
+a window opened in the pre-battle screen is wasted on `art 1300x236` sky quads, so it is frame-gated.
+
+**The panel's backdrop (`DrawNoiseHudOverlay`, `0x1402f7f00`).** `DrawBattleShipPanel` ends bypainting its render target with `noise_01` (`Midground4` rect `3,3765,350,315`, i.e. the whole panel)
+and the `noise_strip_01/02/03` scanlines - all dark blue at 8-12 % alpha, drawn from the atlases, not
+by a shader. The mod detours the function's first seven bytes (`MOV RAX,RSP` + `MOV [RAX+8],RBX`,
+resume `0x1402f7f07`) with a trampoline that reads the call's `(width, height)` in `XMM2`/`XMM3`: the
+ship panel's call (`0,0,350,300`) returns straight to the caller, the map screen's `displayShortage`
+call (`0x1402fa094`, 287 x 197) continues into the original. The trampoline needs `SUB RSP,8` around
+its `preserved_call`, because a function entry is 8 mod 16 while patchy's bridge assumes a
+mid-function site. `hf_wish_tilt` hooks the panel's *call site* (`0x14030033c`), which still lands on
+this entry hook, so the two coexist.
+
+The target panel is only blitted when the battle has a target, so its sprite is recorded one frame
+late; the pointer is stable for the whole battle, so that is invisible.
+
+### 7.3 The gimballed/static split of a thrust bank (REMOVED in 1.4.0)
+
+The 1.1.0 `large` dashboard gave each thrust bank two dials (gimballed / static), which needed the two
+bank sums to be split where the game adds to them: `Engine_ApplyThrustForce` stores each engine's force
+with one `ADDSS xmm10,[r15+sum]` + `MOVSS [r15+sum],xmm10` pair per bank (`0x140029ab9` bank 1,
+`0x140029ad1` bank 2; resume `0x140029acb` / `0x140029ae3`, `RSP` 0 mod 16 at both), and the mod
+detoured both to record `(part, force, bank)` and split it by `part +0x178 != 0` (owns a b2 body =
+gimballed). Both detours are **gone in 1.4.0**, when the four gauges became gun gauges (section 9):
+the dashboard no longer patches anything outside the panel blits.
+
+Kept because the engine facts are still true and useful:
+
+* `part +0x178` is the part's own b2 body; zero means it is a fixture on the Frame (mounted parts),
+  and `Body_AddForceAtPoint` (`0x14001b2c0`) then applies to the master's body.
+* The engine's bank comes from its command list (`+0x370 .. +0x378`, int32 codes): `0x66` = bank 1,
+  otherwise `0x67` = bank 2 - the same precedence the force handler uses.
+* A block's maximum is the sum of its engines' `Stats.m_mdl_thrust` (`GetStats(part + 0x188)`, then
+  `+0xf8`), which is what `GetThrust` multiplies by command strength and `cos`.
+* The RASHOD dial still reads the *totals* (`+0x17fc` + `+0x1800` over
+  `(+0x1664 + +0x1668) * afterburner_multiplier`), which never needed a hook.
+
+### 7.4 The lamps
+
+| lamp | condition |
+|---|---|
+| overheat (17 px, next to the temperature dial) | the hottest engine (`+0x2ec`) >= `engine_temp_max` |
+| fire (13 px, bottom-left) | `byte [ship + 0x1658] != 0`, the same flag `DrawBattleShipPanel` (`0x1402ff2a3`) tests |
+| «ЗАРЯД» (14 px, right) | any gun's reload timer `+0x864 > 0` |
+
+The magazine timer is `Part_Tick`'s per-step countdown: `Creature_ResetWeaponReloadTimers`
+(`0x140074250`) seeds it with `random * m_weapon_load_time`, `Part_Tick` drains it and adds
+`m_weapon_load_amount` rounds when it reaches zero. The gun lists are the two fire groups
+(`+0x13a8` LMB, `+0x13c0` RMB, `Link` stride 0x18, part at `+8`), checked as the reset does.
+
+The lamp art is the stock `fire` Animation (`Midground2`, rect `4056,2440,32,32`, hotspot 16,16)
+scaled to 13-17 px and drawn **additively** (`0x00`), so it glows inside the ring the frame art
+bakes around each lamp; tinted `0xffff6030`.
+
+### 7.5 Traps found in this phase
+
+* **`Media/Tex/*.png` is an atlas slice, at 4096 x 4096.** `Init_HGE` builds a texture-slice array
+  from every PNG in that folder; a sprite whose texture came from there reports 4096 x 4096 and its
+  rect becomes UV `rect/4096`. A 1060 x 338 PNG dropped in as `Midground6.png` was resampled into
+  that box (stretched), so the frame drew as a 4x-magnified crop of its own top-left corner. Ship
+  the art on a 4096² atlas with the picture in the corner, or keep it out of `Media/Tex` (the
+  engine's static `Post_lamp`/`tv_screen` textures live in `Media/Tex_Extra` for that reason).
+* **`hotspot = 0,0` is not honoured**: the parser substitutes the rect's centre.
+* **The level-data HUD draws its screens over the art, not behind it.** Panels drawn under an opaque
+  frame art are invisible; draw the frame first and the panels on top, sized to fit their windows.
+* **Blend state is bound before the vertices are emitted, so the state at flush time decides the
+  whole batch.** A `0x10` (additive) lamp drawn into the same `ShaderDefault` batch as the frame
+  turned the frame and the needles additive - the "translucent HUD" of the third play check. The
+  lamps now get their own `DefaultShader` pass; `example2::log_pass` prints the bound
+  `last flags`/`dest blend` of each pass so a regression is visible in the log.
+* `Gfx_QuadRenderEx` places the hotspot, not the top-left. Art wanted at a pixel position needs
+  `position + scale * hotspot`; the hotspot of the relocated panel is read from the sprite.
+* The (now removed) `Engine_ApplyThrustForce` store site was a *mid-function* site with `RSP` 0 mod 16, while
+  a function-entry hook needs `SUB RSP,8` (the hf_hitscan rule).
+* A sprite's `+0x168` is left at whatever the last draw wrote; the game rewrites the stock panel's
+  `0x10` before each blit, so the panel is safe, but every dashboard sprite is set explicitly.
+
+## 8. The layout is config (v1.3.0)
+
+Both cockpits are described by `layout::SmallLayout` / `layout::LargeLayout` in
+`Modloader/config/dynamic_hud.json`, so a new cockpit needs no Rust. The renderer only walks the
+config: `hud::draw_dial` / `hud::draw_needle` are the two needle paths everywhere (both take the layout's
+`needle_art_offset`), `layout::Windows::fit_scale` is the one panel fit, and `example2` no longer
+holds a single position.
+
+What stays in code, deliberately:
+
+* **Draw order and the two `DefaultShader` passes.** The frame and the needles go into the opaque
+  pass, the ship panels and the additive lamps into the second one; see §4 and §7.5 for why mixing
+  them turned the frame translucent. A layout cannot express that, and it should not: it is one
+  shared batch state, not a per-gauge property.
+* **The order of the four gun gauges is the config's**, but each gauge names its own pool and group
+  (`source`, `group`), so a layout can show any arrangement of four - including two gauges on the
+  same pool. The pools themselves are read from the game's two fire-group lists (§9.1).
+* **The panel composite and the `xray_*` keys**, and the artwork a custom frame needs (the atlas
+  recipe in §7.1 - the mod ships `Midground6`, a player's own frame needs its own texture).
+
+Art sizes and the frame's hotspot are **read from the sprite** at runtime (`hud::sprite_hotspot`
+`+0x198`, `hud::sprite_size` `+0x188`), which is what makes "point it at any animation" work: the
+`.res` already carries the rect and the hotspot, so the config only has to name the animation. The
+shipped defaults are `null` there and resolve to the same 530,169 / 273,201 / 32 x 32 the 1.2.0
+constants hard-coded.
+
+Sprite names are resolved once through `hud::sprite`, a `Mutex<Vec<(String, Option<usize>)>>`
+cache, because `load_sprite` wants a NUL-terminated name and the old code only had `&'static [u8]`
+constants. A failed name is cached as `None`, so a broken gauge logs one line and then draws
+nothing - the dashboard itself keeps running (only a missing **frame** abandons the draw, since
+every other position is relative to it).
+
+The dial maths lives in `layout.rs` and is unit-tested there: `Dial::rotation` and
+`GunGauge::rotation` (`start + value * sweep - art_offset`, value clamped to 0..1, NaN reads 0).
+`config::Config::sanitised` walks both layouts and replaces only non-finite numbers with that field's
+default - no clamps, per the house rule.
+
+## 9. The gun gauges (v1.4.0, ammo rule v1.4.1): magazines, ammo pools and the needle glide
+
+The four `large` gauges under the frame's dials stopped showing the engine bank split (7.3) and show
+the ship's guns instead: the two fire groups' **magazines** on the upper row, their **current ammo
+pool** on the lower one. Nothing is hooked for this - the guns are read from the creature each frame.
+
+### 9.1 Fields (1.163)
+
+| what | where |
+|---|---|
+| group 0 (left mouse) / group 1 (right) gun lists | `creature +0x13a8..+0x13b0` / `+0x13c0..+0x13c8`, `Link` stride `0x18`, the gun part at `+8` |
+| rounds in the magazine (float) | gun `+0x860` |
+| magazine size (int) | `Stats +0x148` (`m_weapon_load_amount`) |
+| reload timer | gun `+0x864` |
+| one **round**'s reload time | `Stats +0x14c` (`m_weapon_load_time`) / magazine size |
+| current ammo index / reserve | gun `+0x850` / `+0x858` |
+| the other picked type / reserve | gun `+0x854` / `+0x85c` |
+| stats record | `GetStats 0x140281e00` from the part's index at `+0x188` else the engine stats would sum wrong |
+
+Rounds reload **one at a time**: `Part_Tick` seeds the timer with `load_time / magazine` and adds one
+round when it reaches zero, draining at `dt * 1.75` for the player's ship and `dt` for everyone else.
+So `1 - timer / (load_time / magazine)` is exactly the fraction of the next round that is in the gun,
+and the needle can ride the timer instead of stepping when the round lands. The x1.75 is invisible to
+the dashboard because it reads the live timer.
+
+**The ammo gauge reads the current pool and nothing else** (v1.4.1): `reserve + loaded` at
+`+0x858`/`+0x860` over the largest count that pool has had in this battle. There is deliberately no
+"is this special ammo" test. 1.4.0 guessed that the *other* slot (`+0x854`/`+0x85c`) was the special
+pool; in the first play check the user's bought shells were the **current** type (index 17) and the
+other slot held the free base issue (index 3, 9999 rounds, minted by `InitBattleGunAmmoReserves`), so
+the gauge read 9999/9999 as the pool emptied - a full needle. It also had to guess by price
+(`AmmoDefList[index] + 0x170`, the flag the pre-combat refund tests), which would misclassify a
+custom round with price 0 and needs the `ammo-extended`-replaced table word.
+
+The user's rule is simpler and self-correcting: **whatever ammo the guns are holding, show its pool.**
+Plain HE is issued 9999 rounds, so its needle sits at the top of the dial and consumption is not
+perceptible; a bought type is a small pool, so every shot visibly walks the needle down. Switching ammo
+(`Gun_SwapAmmoCounters` `0x1401b6e00` rotates the two slots) simply changes which pool is shown, which
+is what the pilot wants. The capacity is remembered per gun **and ammo index**, so switching back and
+forth does not reset the reading.
+### 9.2 The needle glide
+
+Every needle (the four ship dials and the four gun gauges) goes through `hud::needle`, one shared
+state array of eight slots. `hud::needles_begin_frame` takes **one** clock reading per frame -
+`HGE + 0xd68`, the application clock, which freezes when the game is paused - and one `dt` for all
+gauges; a per-gauge clock read would let the first gauge eat the frame's whole step (the same trap
+`hf_wish_tilt` hit in 0.1.2). The step is `value += (target - value) * (1 - exp(-dt / tau))` with
+`tau = needle_smoothing_seconds` (0.1 s), so a step is 63 % done after one tau and 95 % after three,
+at any frame rate (tested at 60 and 144 fps).
+
+Snap frames - the first frame, a different player creature, a clock that went backwards or a gap over
+30 s (the map between battles) - jump every needle to its target and also clear the remembered ammo
+capacities, so nothing from the previous battle glides or lingers.
+
+
