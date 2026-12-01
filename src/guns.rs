@@ -1,4 +1,4 @@
-//! The two fire groups a gun gauge reads: their magazine load and their current ammo pool.
+//! The two fire groups a magazine or ammo gauge reads: their load and their current ammo pool.
 //!
 //! Group `0` is the left mouse button, group `1` the right; both are `Link` vectors on the creature
 //! (`+0x13a8` / `+0x13c0`, stride `0x18`, the gun part at `+8`). Those are the same lists the game
@@ -20,6 +20,14 @@
 //! this battle. Default HE is minted 9999 rounds per gun, so its needle sits at the top of the dial
 //! and barely creeps; a bought type falls as it is fired. The capacity is remembered per gun **and
 //! ammo index**, so the readout survives an ammo switch instead of jumping.
+//!
+//! `GunGauge::shell_progress` (default on) reads both gauge sources with the round currently being
+//! loaded counted as a fraction (`1 - timer / round_time`), so the needle creeps instead of
+//! stepping when the round lands: on `magazine` it is the magazine climbing between rounds, on
+//! `ammo` it is the pool. With `false` both count whole rounds only. If the game takes the round out
+//! of the reserve when it lands rather than when the reload starts, the ammo fraction reads up to
+//! one round high during the load; the alternative is `remaining - 1 + loading` (noted for the play
+//! check).
 
 use std::sync::Mutex;
 
@@ -42,13 +50,19 @@ const OFF_STATS_LOAD_TIME: usize = 0x14c;
 /// Far past any flown design; a longer list is truncated.
 const MAX_GUNS: usize = 32;
 
-/// One fire group, already turned into the two gauge fractions.
+/// One fire group, already turned into the gauge fractions.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) struct Group {
     /// Rounds in the group's magazines, the one being loaded included, over their total size.
     pub(crate) magazine: f32,
-    /// The current ammo pool, over what it held when the battle started.
+    /// The same magazine load in whole rounds only, so the needle steps when a round lands
+    /// (`GunGauge::shell_progress: false`).
+    pub(crate) magazine_whole: f32,
+    /// The current ammo pool in whole rounds, over what it held when the battle started.
     pub(crate) ammo: f32,
+    /// The same pool with the shell being loaded counted as a fraction, so the needle creeps
+    /// between shells instead of stepping (`GunGauge::shell_progress`).
+    pub(crate) ammo_loading: f32,
     /// Some gun of the group has ammo with a known pool (so the ammo gauge means something).
     pub(crate) ammo_active: bool,
     /// Some gun of the group is loading a round.
@@ -59,10 +73,20 @@ pub(crate) struct Group {
 
 impl Group {
     /// The fraction that a gauge reading `source` shows for this group.
-    pub(crate) fn fraction(&self, source: GunSource) -> f32 {
+    ///
+    /// `shell_progress` picks the creeping reading of both round-based sources; `false` gives the
+    /// whole-round one, so the needle steps. It has no meaning for the target's `Fuel`/`Fss`,
+    /// which are not reloaded.
+    ///
+    /// The target's fleet values (`Fuel`/`Fss`) do not come from a fire group, so they read 0 here;
+    /// the dashboard reads them from `hud::ship_values` instead.
+    pub(crate) fn value(&self, source: GunSource, shell_progress: bool) -> f32 {
         match source {
-            GunSource::Magazine => self.magazine,
+            GunSource::Magazine if shell_progress => self.magazine,
+            GunSource::Magazine => self.magazine_whole,
+            GunSource::Ammo if shell_progress => self.ammo_loading,
             GunSource::Ammo => self.ammo,
+            GunSource::Fuel | GunSource::Fss => 0.0,
         }
     }
 }
@@ -147,7 +171,7 @@ pub(crate) unsafe fn groups(ship: usize) -> [Group; 2] {
     groups
 }
 
-/// One group's two fractions.
+/// One group's three fractions (magazine, whole-round pool, pool with the shell being loaded).
 ///
 /// # Safety
 ///
@@ -161,8 +185,10 @@ unsafe fn read_group(
 ) -> Group {
     let mut group = Group::default();
     let mut loaded = 0.0f32;
+    let mut loaded_whole = 0.0f32;
     let mut magazine = 0.0f32;
-    let mut ammo_left = 0i32;
+    let mut ammo_left = 0.0f32;
+    let mut ammo_loading = 0.0f32;
     let mut capacity = 0i32;
 
     let begin = unsafe { hud::rd::<usize>(ship + offset) };
@@ -182,13 +208,17 @@ unsafe fn read_group(
         }
         let gun = unsafe { read_gun(part) };
         loaded += gun.loaded + gun.loading;
+        loaded_whole += gun.loaded;
         magazine += gun.magazine;
         group.reloading |= gun.reloading;
         group.guns += 1;
 
         let pool = gun.pool();
         if let Some((index, remaining)) = pool {
-            ammo_left += remaining;
+            ammo_left += remaining as f32;
+            // The shell being loaded, as a fraction: only this gun's own fraction, so a group whose
+            // guns are at different stages still sums honestly.
+            ammo_loading += remaining as f32 + gun.loading;
             let pool_capacity = remember(&mut memory.capacities, part, index, remaining);
             capacity += pool_capacity;
             group.ammo_active |= pool_capacity > 0;
@@ -213,7 +243,9 @@ unsafe fn read_group(
     }
 
     group.magazine = hud::fraction(loaded, magazine);
-    group.ammo = hud::fraction(ammo_left as f32, capacity as f32);
+    group.magazine_whole = hud::fraction(loaded_whole, magazine);
+    group.ammo = hud::fraction(ammo_left, capacity as f32);
+    group.ammo_loading = hud::fraction(ammo_loading, capacity as f32);
     group
 }
 
@@ -386,18 +418,33 @@ mod tests {
     }
 
     #[test]
-    fn a_group_without_guns_reads_empty() {
+    fn a_group_reads_each_source_with_and_without_the_loading_round() {
         let group = Group {
             magazine: 0.25,
+            magazine_whole: 0.0,
             ammo: 0.5,
+            ammo_loading: 0.505,
             ammo_active: true,
             reloading: true,
             guns: 2,
         };
-        assert_eq!(group.fraction(GunSource::Magazine), 0.25);
-        assert_eq!(group.fraction(GunSource::Ammo), 0.5);
+        assert_eq!(group.value(GunSource::Magazine, false), 0.0);
+        assert_eq!(
+            group.value(GunSource::Magazine, true),
+            0.25,
+            "the round being loaded climbs the magazine needle"
+        );
+        assert_eq!(group.value(GunSource::Ammo, false), 0.5);
+        assert_eq!(
+            group.value(GunSource::Ammo, true),
+            0.505,
+            "the shell being loaded moves the needle"
+        );
+        // The target's own sources never come from a fire group.
+        assert_eq!(group.value(GunSource::Fuel, true), 0.0);
+        assert_eq!(group.value(GunSource::Fss, true), 0.0);
         let none = Group::default();
-        assert_eq!(none.fraction(GunSource::Ammo), 0.0);
+        assert_eq!(none.value(GunSource::Ammo, true), 0.0);
         assert!(!none.ammo_active);
     }
 }

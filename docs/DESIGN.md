@@ -486,4 +486,116 @@ Snap frames - the first frame, a different player creature, a clock that went ba
 30 s (the map between battles) - jump every needle to its target and also clear the remembered ammo
 capacities, so nothing from the previous battle glides or lingers.
 
+Since 1.5.0 the glide is a per-gauge switch (`lerp`, optional, default `true`): a gauge with
+`lerp: false` draws its target directly. The needle state is still advanced every frame, so turning
+the glide back on resumes from the live value instead of jumping.
 
+### 9.3 Intra-shell progress on the round gauges (1.5.0)
+
+`shell_progress` (optional, default `true`) adds the round currently being loaded as the same 0..1
+fraction the magazine uses (`1 - timer / round_time`). It applies to both round-based sources:
+`"magazine"` (`sum(loaded) / sum(size)`, plus the fraction while loading) and `"ammo"`
+(`reserve + loaded` over the largest whole count that pool has had in this battle, plus the fraction).
+`false` reads whole rounds only and the needle steps when the round lands.
+
+Play check 2026-12-01: `false` was inert on `"magazine"`, which always added the loading round - the
+switch only branched for `"ammo"`. `Group` now carries `magazine_whole` and `value()` honours the flag
+for both sources.
+
+For `"ammo"` the capacity is remembered from the **whole** count, so the fraction can never inflate the
+dial's full scale; `fraction` clamps the reading to 1.
+
+The one unverified fact is the reserve timing. If `Part_Tick` decrements `+0x858` when the reload
+*starts*, `reserve + loaded + loading` is exact. If it decrements when the round *lands*, the
+in-flight shell is still in the reserve and the reading is up to one shell high during a reload
+(visible on a small bought pool); the alternative numerator is `remaining - 1 + loading`. The play
+check settles it - a 20-shell pool that creeps above its rest value and then steps down means the
+completion-timed form is the right one.
+
+## 10. v1.5.0: pulsing lamps, no panel text, bigger panels, the target's gauges
+
+### 10.1 The vanilla blinker (`Color_SetPulsingAlpha` `0x14021c720`)
+
+```
+int Color_SetPulsingAlpha(uint rgb, float rate)
+    a = clamp(round(Math_OscillateSin(rate, 0, 1, 0)), 0, 1)
+    return (a * 255) << 24 | (rgb & 0xffffff)
+```
+
+`Math_OscillateSin` (`0x140265990`) is `(sin(t*rate + phase) + 1) * 0.5 * (crest - trough) + trough`
+on `Xtime_get_ticks`, i.e. wall-clock - the vanilla HUD blinkers keep blinking on a paused frame,
+which is the effect being reused. The rounding makes the alpha exactly 0 or 255, so the lamp is
+either drawn or skipped; the mod calls the game helper and gates on `argb >> 24`, drawing with the
+configured colour. Vanilla rates seen in the binary: `0x14035281c` = 15.0 and `0x1403524dc` = 30.0
+(BattleHud markers); the default here is 10.0 (0.63 s cycle).
+
+### 10.2 The panel text (`xray_text`)
+
+`DrawBattleShipPanel` prints its numbers through 14 `CALL Text_DrawSingleLineFormat` (`0x14016f290`)
+sites, all 5-byte `e8 rel32`, verified from the program (addresses and bytes in
+`hud::PANEL_TEXT_SITES`):
+
+```
+0x1402fef0f 0x1402ff17c 0x1402ff345 0x1402ff3e8 0x1402ff5d6 0x1402ff713 0x1402ff83f
+0x1402ff96f 0x1402ffb19 0x1402ffc5a 0x1402ffdfe 0x1402fff0a 0x14030007b 0x140300195
+```
+
+Each becomes a `skip_trampoline(site + 5)`; the functions that build the strings
+(`Text_RightPadInteger`, `Gui_LookupStringByKey`, `Font_SetColor`) keep running, which is why the
+panel's state machine stays consistent. Only installed for `dashboard: "large"` - the panels are the
+game's own and `small`/`vanilla` show them stock.
+
+### 10.3 The target creature (the lower gauges)
+
+`DrawBattleShipPanel`'s mode test is at `0x1402fe0a7` (`CMP R15D, 3`); mode 3 does
+`MOV RDI, [RAX + 0xb00]` at `0x1402fe0b6` where `RAX` is `Profile_GetPlayerCreature(profile, 0)` - so
+the ship the enemy panel draws is `*[player_ship + 0xb00]`. That is the pointer the fuel/FSS gauges
+read. If it is null the panel returns without drawing (`0x1403002fc`), and the mod reads 0.
+
+| value | field |
+|---|---|
+| fuel | `m_tele_fuel_total` **f64** `+0x1638` / `m_init_fuel` **f32** `+0x1994` - the same division the panel's FUEL text does (`MOVSD`/`DIVSD` at `0x1402ffa07`) |
+| FSS charges | `m_tele_fss_total` `+0x16a8` / `m_tele_fss_capacity` `+0x16ac`, both **f32** (`ADDSS` in `Creature_AccumulatePartStats`, `MOVSS` in the panel at `0x1402fff64`) |
+
+### 10.4 The 15 % oversize
+
+`windows.oversize` (0.15) multiplies `fit_scale`: the screen panel goes 0.4833 -> 0.5558, the player
+window 0.6 -> 0.69, both still centred in their rectangles. The panel is 350 x 300, so the screen one
+now overflows its 187 x 145 window by a few pixels on each side and lands on the frame art - accepted,
+because the text that used to occupy that ring is gone.
+
+### 10.5 The overheat lamp threshold and the player's fuel blinker (v1.6.0)
+
+The overheat lamp used to compare against `engine_temp_max` - the temperature dial's full scale. That
+is also where the engine is forced into overheat, and it cools immediately, so the lamp was lit for
+exactly one frame. `overheat_lamp_temp` (default `300.0`) is now its own number: the dial keeps its
+500 full scale, and the lamp lights while any engine is above 300 (`values.hottest`, the hottest
+single engine, so one boiling bank is enough). Both are plain config; nothing is clamped.
+
+The player's fuel dial gained the blinker it never had: `lamps.fuel` at `(403, 196)` - the user's
+measurement from the animation's top-left corner, the same origin the dials use - lit while
+`m_tele_fuel_total / m_init_fuel` is below 20 %, exactly the rule the target's fuel gauge lamp uses.
+It is an ordinary `Lamp`, so it shares the art, colour, pulse and `pulse_rate` of the other blinkers.
+
+
+
+
+## 11. The frames follow the game's language (v1.5.0)
+
+HighFleet stores its UI language in `Config.ini` next to the executable: `CORE_LANGUAGE=1` is
+Russian, `CORE_LANGUAGE=0` or no line at all is English. `lang::detect()` reads that file once from
+`init` (via `std::env::current_exe()` -> `Config.ini`), keeps the answer in an atomic and logs one
+line: `language english (...\Config.ini no CORE_LANGUAGE or 0)`. A missing/unreadable file means
+English, so a botched path cannot leave a Russian-only dashboard on an English install.
+
+`hud::sprite` is the only place a name becomes a sprite, so the choice lives there: on an English
+install it first asks the media for the localised frame (`ENGLISH_ART`: `avion_main` ->
+`avion_main_eng`, `avion_large` -> `avion_large_eng`), the same `_eng` suffix vanilla uses for
+`desk_back_eng`, `title_continue_eng` and friends. When that name ships no animation, it falls back
+to the requested name and logs `no '<eng>' art; drawing '<name>' instead`. Only the two frames carry
+text; the needles, gauges and lamps have no localised variant and are never re-named.
+
+`Media/Tex/Midground6.res` declares the `large` frame twice, `avion_large` and the pre-1.5.0 alias
+`example2_panel`, both pointing at the same rect, so an older config keeps drawing and the new name
+is the one to localise. Nothing is re-read per frame - the cache holds the resolved handle - so a
+language change applies on the next launch.

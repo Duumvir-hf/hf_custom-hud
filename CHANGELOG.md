@@ -1,5 +1,98 @@
 # Changelog
 
+## 1.6.0 - 2026-12-01
+
+**Two fixes from a play check: the player's fuel dial gets its own low-fuel blinker, and the
+overheat blinker leaves the dial's full scale.** No behaviour change to the gauges themselves.
+
+* **The player's fuel dial has a blinker.** `large.lamps.fuel` (default on) at `(403, 196)`, centred
+  under the `MW` dial, drawn with the same lamp art/colour/pulse as the rest. It lights while your
+  own fuel (`m_tele_fuel_total / m_init_fuel`) is below 20 %, the rule the target's fuel gauge
+  already used. Config: `{ "draw": true, "at": [403, 196], "size": 13 }`.
+* **The overheat blinker lights at 300, not at the dial's full scale.** New top-level
+  `overheat_lamp_temp` (default `300.0`); `engine_temp_max` stays the temperature dial's full scale.
+  At `engine_temp_max` the engine is already forced into overheat and cools on its next tick, so the
+  lamp only ever showed for a single frame - the 300 threshold keeps it lit while the engine is
+  actually hot. The lamp still reads the **hottest** engine, so it also catches a single boiling
+  bank.
+* Artifacts: 57 tests, DLL
+  `47E188AA6B1A5BF46D6EBEACA8395ACE4545EEF38C7BD857327860819FC97C1C` (550 912 B), shipped config
+  `0DA9DE3434C412D60E09C4709B3F61E6B6D8EA7D880C2BAB0D2DC09D418BA94D`. Installed in the test build.
+
+## 1.5.0 - 2026-11-30
+
+**The four changes asked for on 2026-11-30 - blinkers pulse, the right-most blinker is gone, the x-ray
+panels lose their text and grow 15 %, and the lower gauge pair becomes the target's fuel and FSS
+charges - plus two gauge switches: per-gauge `lerp`, and `shell_progress` for the round gauges.**
+Verified in play 2026-12-01 except the `shell_progress: false` fix, which that check found and which
+is new in the rebuilt DLL.
+
+* **A. Lit lamps blink.** `hud::blink_colour` calls the game's own `Color_SetPulsingAlpha`
+  (`0x14021c720`), which is the missile-warning blinker's effect: it rounds its sine to alpha 0 or
+  255, so a lamp is either drawn or not - never faded. Every lit blinker uses it (the four gauge
+  lamps, the overheat and fire lamps, «ЗАРЯД»), one implementation in `example2::draw`. New
+  `lamps.pulse` (default `true`) and `lamps.pulse_rate` (default `10.0` rad/s = 0.63 s cycle; the
+  vanilla HUD uses 15 and 30).
+* **B. The right-most blinker is removed.** That is the «ЗАРЯД» lamp at `(934, 136)`, the reload tell
+  at the far right of the frame - `lamps.charge.draw` now defaults to `false` (the key still exists;
+  `true` brings it back).
+* **C1. No text on the x-ray panels** (`xray_text`, default `true`): the 14 `Text_DrawSingleLineFormat`
+  calls inside `DrawBattleShipPanel` are skipped with the same `skip_trampoline` recipe as the
+  `xray_skip` composites, so both windows show only their schematics. The string-building calls stay,
+  so the panel's own state machine is untouched. All 14 sites are byte-verified first; a mismatch
+  leaves the text alone and keeps the dashboard.
+* **C2. The panels are 15 % bigger** (`large.windows.oversize`, default `0.15`): the drawn 350 x 300
+  panel is `fit_scale x 1.15` (0.483 -> 0.556 screen, 0.6 -> 0.69 player window), centred as before,
+  so it spills a little onto the frame art. The window rectangles and the artwork are unchanged.
+* **D. The lower gauge pair = the target's fuel and FSS charges** (`source: "fuel"` / `"fss"`):
+  `m_tele_fuel_total / m_init_fuel` and `m_tele_fss_total / m_tele_fss_capacity` of the creature
+  `DrawBattleShipPanel`'s mode 3 draws - `*[player_ship + 0xb00]` (verified at `0x1402fe0b6`) - which
+  is exactly what the panel text used to print. Both read 0 and their blinkers stay dark when there
+  is no target. `source: "ammo"` and its reading code remain for players who want the old pair.
+* **E. Every gauge's glide is a switch** (`lerp`, optional, default `true`): `false` draws the target
+  itself instead of the 0.1 s glide, on the four ship dials and the four gauges alike. The glide state
+  keeps advancing either way, so flipping it back on resumes from the live value.
+* **F. The round gauges can count the round being loaded** (`shell_progress`, optional, default
+  `true`, `source: "magazine"` and `"ammo"`): the needle creeps with the reload (`1 - timer /
+  round_time`) instead of stepping when the round lands; `false` counts whole rounds only. For
+  `"ammo"` the pool becomes `reserve + loaded + fraction`, and the capacity stays the largest whole
+  count, so the fraction never inflates full scale. **Play check 2026-12-01:** the creeping reading
+  was confirmed, but `false` changed nothing - the magazine source always counted the loading round
+  and ignored the switch. Fixed: `Group` carries `magazine_whole` and `value()` honours the flag for
+  both round-based sources. **Still open:** with `"ammo"`, if the game keeps the in-flight round in
+  the reserve until it lands, the needle reads up to one round high during a reload (visible on a
+  small bought pool); the alternative formula is `remaining - 1 + loading`.
+* Verified in play 2026-12-01 (user): A (lamps blink), B («ЗАРЯД» absent), C1 (no text on either
+  x-ray), C2 (size), D (no target = both needles fully left, a target shows its fuel % and FSS
+  charges), E (lerp off snaps), F (creep confirmed; `false` was inert and is fixed above).
+* **G. The frames follow the game's language.** `lang::detect()` reads `CORE_LANGUAGE` from
+  `Config.ini` next to the executable once at startup (`1` = Russian, `0` or absent = English, which
+  is also the fallback when the file cannot be read or the value is anything else). On an English
+  install `hud::sprite` asks for the localised frame first - `avion_main_eng`, `avion_large_eng`,
+  the same `_eng` suffix the game uses for `desk_back_eng`/`title_continue_eng` - and falls back to
+  the Russian name when that art is missing (one info line: `no 'avion_large_eng' art; drawing
+  'avion_large' instead`). Only the frames carry text, so needles/gauges/lamps are untouched. The
+  language is read once and the sprite handles are cached, so a switch applies on the next launch.
+  The `large` frame animation is now `avion_large` (`example2_panel` stays in `Midground6.res` as the
+  old alias, so a pre-1.5.0 config keeps drawing).
+* Rebuilt 2026-12-01 with G and the F fix: 57 tests, DLL
+  `CA5A5D51EECA2787AA2359F79E12B51063704BBC9AF6684FCEDD720C5EA65DD1` (547 840 B), shipped config
+  regenerated from the defaults (same keys as above).
+* **D layout reorder** (same day, user request): the two magazines stack in the left column and the
+  target's fuel/FSS in the right (`602,162` = fuel, `494,228` = magazine group 1), each lamp moved
+  with its gauge and still follows its own rule. Config-only; `GunDials::default`, the shipped
+  template and the test install all match. DLL
+  `C529EECF695A983FF5CB2874C731E56B3EDDD5F43BA96E08AD629C6E66083DD4` (547 840 B, 57 tests).
+* Tests: 54 (was 50) - the 14 text sites decode to `Text_DrawSingleLineFormat`, the 15 % scales, the
+  new defaults, the blinker's lit/off rule, and the optional `lerp`/`shell_progress` keys.
+* Built 2026-11-30: 54 tests, `cargo fmt` clean, DLL
+  `592CC13EBE44B83F6928A09606EF14DAE4F0ACD8AE3C52876EE3CE9C75D4F786` (535 040 B), shipped config
+  `33EC7C6B7F76B1E5E67348F3C2998FE44239FF5079D03707C8338D3272694048`. Installed in the test build
+  (`large`, `xray_text: false`, verbose).
+* Rebuilt 2026-12-01 with the `shell_progress: false` fix (magazine source): 54 tests, DLL
+  `2616230684E627CCE94271C57F69384AB409E533C6BC99CD0EF0F33D04D45C8A` (535 040 B), same shipped
+  config. Installed in the test build (`large`, `xray_text: false`, `lerp: false`, verbose).
+
 ## 1.4.1 - 2026-11-29
 
 **The lower pair of gun gauges now shows the current ammo pool, with no attempt to classify the ammo.**

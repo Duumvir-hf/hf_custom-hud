@@ -129,8 +129,12 @@ pub(crate) struct Config {
     pub dashboard: Dashboard,
     /// The engine temperature that fills the temperature dial (vanilla overheat threshold 500.0;
     /// hf_tuning's per-engine thresholds are baked into patched instructions and cannot be read).
-    /// On the `large` dashboard it is also the overheat lamp's threshold.
     pub engine_temp_max: f32,
+    /// The hottest engine temperature that lights the overheat blinker. Kept separate from
+    /// `engine_temp_max` on purpose: at the full scale the engine is already forced into overheat and
+    /// cools on the next tick, so a lamp there flashes for one frame (vanilla's own overheat point is
+    /// below the dial's full scale).
+    pub overheat_lamp_temp: f32,
     /// The thrust multiplier of the afterburner (Shift); the thrust dial reads the current thrust
     /// as a fraction of `bank thrust * this`.
     pub afterburner_multiplier: f32,
@@ -152,6 +156,10 @@ pub(crate) struct Config {
     /// the game's clear colour transparent so only the schematic and the text show, `vanilla` leaves
     /// the dark plate.
     pub xray_clear: PanelClear,
+    /// `large` only: draw the numbers the x-ray panels print inside themselves (`true`, default) or
+    /// skip the 14 text draws, leaving only the schematics. The values move onto the lower gauge pair
+    /// (target fuel and FSS charges) instead.
+    pub xray_text: bool,
     /// One line per battle with the raw values and the frame position.
     pub verbose_logging: bool,
     /// Installs the draw probes: every sprite whose artwork is at least 100 px on a side, plus the
@@ -173,6 +181,7 @@ impl Default for Config {
             enabled: true,
             dashboard: Dashboard::default(),
             engine_temp_max: 500.0,
+            overheat_lamp_temp: 300.0,
             afterburner_multiplier: 2.0,
             frame_offset_x: 0.0,
             frame_offset_y: 0.0,
@@ -180,6 +189,7 @@ impl Default for Config {
             xray_background: false,
             xray_skip: XraySkip::default(),
             xray_clear: PanelClear::default(),
+            xray_text: true,
             verbose_logging: false,
             probe_draws: false,
             small: SmallLayout::default(),
@@ -202,6 +212,7 @@ impl Config {
         };
         let mut config = self.clone();
         config.engine_temp_max = finite(self.engine_temp_max, defaults.engine_temp_max);
+        config.overheat_lamp_temp = finite(self.overheat_lamp_temp, defaults.overheat_lamp_temp);
         config.afterburner_multiplier =
             finite(self.afterburner_multiplier, defaults.afterburner_multiplier);
         config.frame_offset_x = finite(self.frame_offset_x, defaults.frame_offset_x);
@@ -285,6 +296,10 @@ mod tests {
             "v1.0.0 stays the default"
         );
         assert_eq!(config.engine_temp_max, 500.0);
+        assert_eq!(
+            config.overheat_lamp_temp, 300.0,
+            "the lamp lights before the engine is forced into overheat at the dial's full scale"
+        );
         assert_eq!(config.afterburner_multiplier, 2.0);
         assert_eq!(config.frame_offset_x, 0.0);
         assert_eq!(config.frame_offset_y, 0.0);
@@ -294,6 +309,10 @@ mod tests {
         );
         assert!(!config.verbose_logging, "a fresh install stays quiet");
         assert!(config.unknown.is_empty());
+        assert!(
+            config.xray_text,
+            "the panels keep their own text unless asked otherwise"
+        );
     }
 
     #[test]
@@ -344,6 +363,7 @@ mod tests {
     fn non_finite_numbers_fall_back() {
         let config = Config {
             engine_temp_max: f32::NAN,
+            overheat_lamp_temp: f32::NAN,
             afterburner_multiplier: f32::INFINITY,
             frame_offset_x: f32::NEG_INFINITY,
             frame_offset_y: f32::NAN,

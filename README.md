@@ -6,7 +6,7 @@ video. Every frame, window, dial, needle and lamp is a config value, so a custom
 rebuild. One dashboard is drawn at a time, chosen in the config; `vanilla` leaves the battle HUD
 untouched.
 
-Version **1.4.1** — MIT — [changelog](CHANGELOG.md) — [design notes and engine reference](docs/DESIGN.md)
+Version **1.5.0** — MIT — [changelog](CHANGELOG.md) — [design notes and engine reference](docs/DESIGN.md)
 — [github.com/Duumvir-hf/hf_custom-hud](https://github.com/Duumvir-hf/hf_custom-hud)
 
 The mod's own files keep their original names (`hf_dynamic_hud.dll`,
@@ -29,7 +29,7 @@ and goes with the battle HUD and never lingers on the pre-battle screen.
 | `dashboard` | what you get |
 |---|---|
 | `"small"` (default) | the later pre-release cockpit: a 547 × 402 frame with **R-150** thrust, **ВЫСОТА**, **ТЕМП. ДВИГ.** and **ТОПЛИВО %**, wrapped around the panel in place |
-| `"large"` | the earlier pre-release cockpit: a 1060 × 338 frame at the bottom-left with **РАСХОД**, altitude, engine temperature, fuel (on the dial the art labels **MW**) and four gun gauges (the two fire groups' magazines and current ammo pools), plus the overheat, fire and «ЗАРЯД» lamps. Your own ship's x-ray fills the 210 × 210 window at the frame's left, and the **target's** x-ray moves from the bottom-right of the screen into the frame's central screen |
+| `"large"` | the earlier pre-release cockpit: a 1060 × 338 frame at the bottom-left with **РАСХОД**, altitude, engine temperature, fuel (on the dial the art labels **MW**), four gauges (the two fire groups' magazines and the **target's** fuel and FSS charges) and the overheat and fire lamps (they blink). Your own ship's x-ray fills the 210 × 210 window at the frame's left, and the **target's** x-ray moves from the bottom-right of the screen into the frame's central screen — neither panel prints text any more |
 | `"vanilla"` | nothing is drawn and nothing is hooked — the battle HUD is exactly stock |
 
 The arcade take-off and landing sequence keeps the game's own cockpit in every mode.
@@ -52,19 +52,24 @@ warning.
 |---|---|
 | **РАСХОД** | total thrust (all engines), same full scale as R-150 |
 | altitude | hull altitude across the loaded level, as above |
-| **ТЕМП. ДВИГ.** + overheat lamp | the average temperature of every engine; the lamp lights when the **hottest** engine reaches `engine_temp_max` |
-| the dial labelled **MW** | fuel — the same percentage the vanilla panel prints (the fuel gauge's old spot now holds the x-ray) |
-| 4 × gun gauges, upper pair | each fire group's **magazine**: rounds loaded over the magazine size. `−90°` = empty (left), vertical = half, `+90°` = full (right); while a round is being loaded the needle travels with it, so a burst empties the dial and the reload climbs it back. The blinker under a dial lights while that group is reloading |
-| 4 × gun gauges, lower pair | each fire group's **current ammo pool**: the rounds of whatever ammo the guns are loaded with now (reserve + loaded) over what that pool held when the battle started. Plain HE is issued 9999 rounds, so its needle sits at the top and barely moves; a bought type (AP, proximity, incendiary, ...) is a small pool, so every shot walks the needle down. The blinker lights below 20 % |
-| 210 × 210 window, left | your own ship's x-ray |
-| central screen | the target's x-ray (the panel that normally sits at the bottom-right of the battle screen) |
+| **ТЕМП. ДВИГ.** + overheat lamp | the average temperature of every engine; the lamp lights when the **hottest** engine reaches `overheat_lamp_temp` (`300` by default, below the dial's full scale so it stays lit while the engine is hot) |
+| the dial labelled **MW** | fuel — the same percentage the vanilla panel prints (the fuel gauge's old spot now holds the x-ray); its blinker under the dial blinks while your fuel is below 20 % |
+| 4 × gauges, left column | each fire group's **magazine**, stacked: group 0 (left mouse button) on top, group 1 below. `−90°` = empty (left), vertical = half, `+90°` = full (right); while a round is being loaded the needle travels with it, so a burst empties the dial and the reload climbs it back. The blinker under each dial blinks while that group is reloading |
+| 4 × gauges, right column | the **target's** condition, stacked: top = its **fuel** (`m_tele_fuel_total / m_init_fuel`, the percentage its x-ray panel used to print), bottom = its **FSS charges left** (`m_tele_fss_total / m_tele_fss_capacity`). Both gauges read empty when the battle has no target; their blinkers blink while the value is below 20 % |
+| 210 × 210 window, left | your own ship's x-ray, schematic only |
+| central screen | the target's x-ray (the panel that normally sits at the bottom-right of the battle screen), schematic only |
 | fire lamp | the game's own "ship on fire" flag (the one the stock panel turns into ON FIRE) |
-| «ЗАРЯД» lamp | a gun of the ship is reloading its magazine |
 
 The two ship panels are drawn **over** the frame art, the way the game's own level-data HUD screens
-are, and each is scaled uniformly to fit inside its window. The needles and lamps are drawn last.
+are, and each is scaled uniformly to fit its window and then made 15 % bigger (`windows.oversize`), so
+it spills a little onto the art around the window. The needles and lamps are drawn last, and every
+lit lamp blinks (the vanilla on/off cycle, not a fade).
 
-The gun-gauge needles and the MW dial are drawn with the `avion_arrow_*` needles shipped in
+The panel numbers (TADS timer, FUEL, EVAC, FSS, expendables) are gone in `large` mode: the 14 text
+draws inside the panel are skipped, so only the schematics remain. `xray_text: true` brings the text
+back; the two values that matter in a fight now live on the lower gauge pair.
+
+The gauge needles and the MW dial are drawn with the `avion_arrow_*` needles shipped in
 `Midground4`; the artwork's own needles were removed when the frame was reconstructed from the video
 still.
 
@@ -97,18 +102,20 @@ image there is resampled to 4096² and comes back as a magnified crop of itself.
 |---|---|---|
 | `enabled` | `true` | `false` = not installed at all |
 | `dashboard` | `"small"` | `"small"`, `"large"` or `"vanilla"`; any other value is rejected and the defaults are used |
-| `engine_temp_max` | `500.0` | the temperature that fills the engine dial; match your overheat threshold. On `large` it is also the overheat lamp's threshold |
+| `engine_temp_max` | `500.0` | the temperature that fills the engine dial; match your overheat threshold |
+| `overheat_lamp_temp` | `300.0` | the hottest engine temperature that lights the overheat blinker. Separate from the dial's full scale on purpose: at `engine_temp_max` the engine is already forced into overheat and cools on the next tick, so a lamp there flashes for a single frame |
 | `afterburner_multiplier` | `2.0` | the Shift thrust multiplier; the thrust dial divides by `bank thrust × this` |
 | `frame_offset_x` | `0.0` | extra horizontal nudge of the frame in pixels |
 | `frame_offset_y` | `0.0` | extra vertical nudge of the frame in pixels |
 | `needle_smoothing_seconds` | `0.1` | the time constant of the needle glide: a needle covers ~63 % of a step in this time and ~95 % in three times it. `0` (or less) snaps like a bare gauge |
 | `xray_background` | `false` | `large` only: `false` (default) draws the two x-ray panels additively and skips their own backdrop/scanline layer, so a window shows only the ship schematic and its text over the frame art; `true` keeps the stock panel exactly as the game draws it, backdrop, scanlines and opaque composite included |
 | `xray_clear` | `"transparent"` | `large` only: the panels' own backdrop. The game clears each panel's render target to a flat blue-grey (`0xff323c3c`) before drawing into it; `"transparent"` turns that clear transparent so only the schematic and the text show, `"vanilla"` keeps the dark plate |
+| `xray_text` | `true` | `large` only: `false` skips the 14 text draws the ship panels do inside themselves, so both x-ray windows show only the ship schematic. The target's fuel and FSS values are on the lower gauge pair instead |
 | `xray_skip` | `"none"` | **all dashboards, `vanilla` included**: which of the ship panel's three in-panel composite draws stay switched off — `"none"` (default, the game's own rendering), `"pre"`, `"mid"`, `"post"`, `"both"` (pre + post) or `"all"`. `"both"` leaves the panels drawing their raw part textures plus the red damage overlay instead of the x-ray look; `"mid"`/`"all"` also break the panel text layout, so they are diagnostics, not settings. See `docs/xray-raw-textures.md` |
 | `verbose_logging` | `false` | one line per battle with the values and the frame position, plus the live blend state once |
 | `probe_draws` | `false` | diagnostics: logs the big sprite draws and the draws right after a ship panel starts rendering (it hooks two renderer functions, so leave it off for normal play) |
 | `small` | see below | the `small` cockpit's frame, screen cut-out and four dials |
-| `large` | see below | the `large` cockpit's frame, ship-panel windows, eight dials and lamps |
+| `large` | see below | the `large` cockpit's frame, ship-panel windows, four dials, four gauges and lamps |
 
 Numbers are taken as written; only a non-finite value falls back to its default. Unknown keys are
 reported and ignored.
@@ -133,6 +140,7 @@ file spells both layouts out in full, so copying a dial object out of it is the 
 | `sweep` | how far the needle travels for a full value (`-225` reverses it) |
 | `scale` | the needle art's size multiplier |
 | `sprite` | the needle animation, e.g. `"avion_arrow_04"` |
+| `lerp` | optional, `true` by default: glide the needle to a new value over `needle_smoothing_seconds`; `false` snaps it there |
 
 `dials.thrust` is the total-thrust dial (R-150 on `small`, РАСХОД on `large`); the other three are
 `altitude`, `temperature` and `fuel`. Which ship value each one reads is fixed, the geometry is not.
@@ -150,32 +158,44 @@ file spells both layouts out in full, so copying a dial object out of it is the 
 
 ### The `large` ship-panel windows
 
-`windows.target` (`[x, y, width, height]`), `windows.player` (the same), and `windows.panel_size`
-(the stock panel's own size, which each window scales to fit and centres).
+`windows.target` (`[x, y, width, height]`), `windows.player` (the same), `windows.panel_size`
+(the stock panel's own size, which each window scales to fit and centres) and `windows.oversize`
+(how much larger than the window the panel is drawn: `0.15` = 15 % bigger, `0.0` fits exactly, a
+negative value shrinks it).
 
-### The `large` gun gauges
+### The `large` gauges
 
 `gun_dials.draw` hides the whole group and `gun_dials.lamp_size` is every blinker's width. `gauges`
 holds exactly four objects of `{ "draw", "source", "group", "x", "y", "start", "sweep", "scale",
-"sprite", "lamp": [x, y] }`: `source` is `"magazine"` or `"ammo"`, `group` is `0` (left mouse
-button) or `1` (right), and the rest is the needle as in a dial (`-90` idle/empty at the left, `+90`
-full at the right). The shipped layout is the two magazines on the upper row and the two ammo pools
-below, in group order; any arrangement of four is legal, including two gauges on the same pool.
+"sprite", "lamp": [x, y] }` plus the optional `lerp` (as on a dial) and `shell_progress`: `source` is
+`"magazine"`, `"ammo"`, `"fuel"` or `"fss"`, `group` is `0` (left mouse button) or `1` (right) and is
+ignored by `"fuel"`/`"fss"`, and the rest is the needle as in a dial (`-90` idle/empty at the left,
+`+90` full at the right). The shipped layout is the two magazines on the upper row and the target's
+fuel and FSS below; any arrangement of four is legal, including two gauges on the same value.
 
 The magazine needle reads `sum(loaded + round in progress) / sum(magazine size)` over the group, and a
 round's progress comes from the live reload timer, so it travels with the load instead of jumping when
-the round lands. The ammo needle reads `sum(reserve + loaded) / sum(the largest count that pool has
-had in this battle)` — the **current** ammo, whichever type it is, with no attempt to classify it:
-plain HE is issued 9999 rounds and so reads full all battle, while a bought type is a small pool that
-falls with every shot. Switching ammo just changes which pool is shown.
+the round lands. `"fuel"` and `"fss"` read the creature `DrawBattleShipPanel`'s mode 3 draws — the
+player's target — as fractions of full. `"ammo"` is the older per-group reading: the current ammo
+pool over the largest count it has had this battle. `shell_progress` (optional, `true` by default)
+applies to `"magazine"` and `"ammo"`: `true` counts the round being loaded as a fraction, so the
+needle creeps; `false` counts whole rounds and steps like a plain counter. Plain HE is issued 9999
+rounds and so reads full all battle, while a bought type is a small pool that falls with every shot.
 
 ### The `large` lamps
 
 `lamps.sprite` is the lamp art (the stock `"fire"` glow), `lamps.art_size` is its own width — `null`
 reads the art's extents, so any art works — and `lamps.colour` is `"0xffff6030"` (ARGB) or
-`"#ff6030"` (RGB, opaque). `temperature` (the hottest engine reached `engine_temp_max`), `fire` (the
-game's own "ship on fire" flag) and `charge` (a gun is reloading) are each
-`{ "draw", "at": [x, y], "size" }`.
+`"#ff6030"` (RGB, opaque). `temperature` (the hottest engine reached `overheat_lamp_temp`), `fuel`
+(your own fuel is below 20 %, under the player's fuel dial), `fire` (the game's own "ship on fire"
+flag) and `charge` (a gun is reloading) are each `{ "draw", "at": [x, y], "size" }`; `charge` is the
+«ЗАРЯД» lamp at the far right of the frame and is **off by default** (set `draw: true` to bring it
+back).
+
+`lamps.pulse` (default `true`) makes every lit lamp blink with the game's own pulsing alpha — the
+missile-warning blinker's on/off cycle — and `lamps.pulse_rate` is the oscillator's angular rate in
+radians per second (`10.0` is a 0.63 s cycle; the vanilla HUD blinkers use 15 and 30). `pulse: false`
+keeps the lamps steadily lit.
 
 ### Sprite names
 
@@ -201,13 +221,20 @@ disables its dashboard.
   than solid. Nothing to configure here; it is a layout overlap.
 * **Other HUD mods** that hook the same panel blits (`0x1403090fc`, and `0x140309151` in `large`
   mode) will collide. The mod checks the bytes first and refuses to install rather than patching
-  something else. In `large` mode the two `Engine_ApplyThrustForce` bank stores are byte-checked too.
+  something else.
 * **The `small` frame's bottom edge sits a few pixels below the screen**, exactly like the
   pre-release build.
 * The `small` frame is drawn from the sprites already in `Midground4`. The `large` frame is a
   hand-cleaned reconstruction of pre-release HighFleet cockpit art, shipped with this mod as
   `Media/Tex/Midground6.png` (a 4096² atlas holding it in the top-left corner) and declared by
   `Media/Tex/Midground6.res`.
+* **Language.** The mod reads the game's own setting once at startup from `Config.ini` next to the
+  executable (`CORE_LANGUAGE=1` = Russian, `0` or no line = English) and, on an English install, asks
+  for the English frame art first: `avion_large_eng` for the `large` dashboard and `avion_main_eng`
+  for `small` — the same `_eng` suffix the game uses for its own localised media. If that artwork is
+  not shipped, the Russian frame is drawn instead, so nothing disappears. Needles, gauges and lamps
+  carry no text and never change. A language change applies on the next launch, because the sprite
+  is resolved once per session.
 
 ## Log
 
@@ -220,13 +247,15 @@ hf_dynamic_hud: frame at (-4, 684) for panel (0, 780); values 0.000 / 0.973 / 0.
 and for `large`:
 
 ```
-hf_dynamic_hud: large dashboard frame at (0, 742) for panel (0, 780); values ... ; gun groups magazine 0.500/1.000, ammo 1.000/1.000
+hf_dynamic_hud: large dashboard frame at (0, 742) for panel (0, 780); values ... ; gun groups magazine 0.500/1.000, ammo 1.000/1.000; target 0x1f2a3c40 fuel 0.420, FSS 0.750
+hf_dynamic_hud: target 0x1f2a3c40 first seen: fuel 0.420 of full, FSS 0.750 of capacity
 hf_dynamic_hud: gun group 0 0x1f2a3c40: current ammo index 17: 10 left of 10 issued
 hf_dynamic_hud: gun group 0 0x1f2a3c40: magazine 4 rounds, loaded 2.00, reload timer 0.000s, load time 1.000s
 ```
 
 The two `gun groups` pairs are the fire groups' magazine and ammo fractions, in group order (0 = left
-mouse button, 1 = right). The per-gun lines are printed once per gun per battle and are the fastest way
+mouse button, 1 = right); `target` is the creature the enemy x-ray shows (0 = no target) with the two
+values its lower gauges read. The per-gun lines are printed once per gun per battle and are the fastest way
 to see whether a field reads what it should: the ammo line gives the current ammo index and how much of
 its issued pool is left, and the magazine line gives the Stats `m_weapon_load_amount` as float, the
 live `+0x860` loaded count and the Stats `m_weapon_load_time`. Once per session the blend state the

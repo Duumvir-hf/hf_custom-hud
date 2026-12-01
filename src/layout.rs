@@ -34,6 +34,11 @@ fn finite_quad(value: &mut [f32; 4], fallback: [f32; 4]) {
     }
 }
 
+/// The default for a key that is optional but on by default (`lerp`, `shell_progress`).
+fn yes() -> bool {
+    true
+}
+
 /// A sprite colour, written `"0xffff6030"` (ARGB) or `"#ff6030"` (RGB, opaque).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Colour(pub(crate) u32);
@@ -100,6 +105,11 @@ pub(crate) struct Dial {
     /// (plus `avion_arrow_clock_01/02`); the cockpits' own needles are `avion_arrow_02` (small),
     /// `avion_arrow_04` (medium) and `avion_arrow_07` (long).
     pub sprite: String,
+    /// `true` (the default) glides the needle to a new value over `needle_smoothing_seconds`;
+    /// `false` snaps it there, the pre-1.4.0 behaviour. Optional in the file, so an older config
+    /// still parses.
+    #[serde(default = "yes")]
+    pub lerp: bool,
 }
 
 impl Dial {
@@ -153,6 +163,7 @@ impl Dials {
                 sweep: 225.0,
                 scale: 0.8,
                 sprite: String::from("avion_arrow_02"),
+                lerp: true,
             },
             altitude: Dial {
                 draw: true,
@@ -162,6 +173,7 @@ impl Dials {
                 sweep: 180.0,
                 scale: 0.85,
                 sprite: String::from("avion_arrow_04"),
+                lerp: true,
             },
             temperature: Dial {
                 draw: true,
@@ -171,6 +183,7 @@ impl Dials {
                 sweep: 285.0,
                 scale: 1.0,
                 sprite: String::from("avion_arrow_04"),
+                lerp: true,
             },
             fuel: Dial {
                 draw: true,
@@ -180,6 +193,7 @@ impl Dials {
                 sweep: 330.0,
                 scale: 0.5,
                 sprite: String::from("avion_arrow_07"),
+                lerp: true,
             },
         }
     }
@@ -195,6 +209,7 @@ impl Dials {
                 sweep: 225.0,
                 scale: 1.0,
                 sprite: String::from("avion_arrow_04"),
+                lerp: true,
             },
             altitude: Dial {
                 draw: true,
@@ -204,6 +219,7 @@ impl Dials {
                 sweep: 180.0,
                 scale: 1.0,
                 sprite: String::from("avion_arrow_04"),
+                lerp: true,
             },
             temperature: Dial {
                 draw: true,
@@ -213,6 +229,7 @@ impl Dials {
                 sweep: 285.0,
                 scale: 1.0,
                 sprite: String::from("avion_arrow_02"),
+                lerp: true,
             },
             fuel: Dial {
                 draw: true,
@@ -222,6 +239,7 @@ impl Dials {
                 sweep: 330.0,
                 scale: 1.0,
                 sprite: String::from("avion_arrow_07"),
+                lerp: true,
             },
         }
     }
@@ -273,7 +291,7 @@ impl Default for LargeFrame {
     fn default() -> Self {
         Self {
             draw: true,
-            sprite: String::from("example2_panel"),
+            sprite: String::from("avion_large"),
             above_panel: 38.0,
             hotspot: None,
         }
@@ -326,6 +344,10 @@ pub(crate) struct Windows {
     pub player: [f32; 4],
     /// The size of the stock ship panel, which each window scales to fit.
     pub panel_size: [f32; 2],
+    /// How much larger than its window the panel is drawn, as a fraction: `0.15` is the default 15 %
+    /// bigger, `0.0` fits it exactly. The window rectangles do not move, so a grown panel spills onto
+    /// the frame art around them - deliberate, since the panel's own text no longer lives there.
+    pub oversize: f32,
 }
 
 impl Default for Windows {
@@ -334,6 +356,7 @@ impl Default for Windows {
             target: [675.0, 139.0, 187.0, 145.0],
             player: [4.0, 124.0, 210.0, 210.0],
             panel_size: [350.0, 300.0],
+            oversize: 0.15,
         }
     }
 }
@@ -344,12 +367,23 @@ impl Windows {
         (window[2] / self.panel_size[0]).min(window[3] / self.panel_size[1])
     }
 
+    /// The scale the panel is actually drawn at: [`Windows::fit_scale`] with `oversize` applied.
+    pub(crate) fn draw_scale(&self, window: [f32; 4]) -> f32 {
+        let growth = if self.oversize.is_finite() {
+            1.0 + self.oversize
+        } else {
+            1.0
+        };
+        self.fit_scale(window) * growth
+    }
+
     fn sanitised(&self) -> Windows {
         let default = Windows::default();
         let mut windows = self.clone();
         finite_quad(&mut windows.target, default.target);
         finite_quad(&mut windows.player, default.player);
         finite_pair(&mut windows.panel_size, default.panel_size);
+        finite(&mut windows.oversize, default.oversize);
         windows
     }
 }
@@ -360,7 +394,8 @@ impl Windows {
 pub(crate) struct GunGauge {
     pub draw: bool,
     pub source: GunSource,
-    /// The fire group: `0` is the left mouse button, `1` the right.
+    /// The fire group: `0` is the left mouse button, `1` the right. Ignored by `Fuel` and `Fss`,
+    /// which read the target rather than a group.
     pub group: u8,
     /// The needle's pivot inside the frame, in pixels.
     pub x: f32,
@@ -375,6 +410,14 @@ pub(crate) struct GunGauge {
     pub sprite: String,
     /// The blinker's centre (`[x, y]`), usually a little below the dial.
     pub lamp: [f32; 2],
+    /// `true` (the default) glides the needle to a new value; `false` snaps it. Optional in the file.
+    #[serde(default = "yes")]
+    pub lerp: bool,
+    /// `magazine` and `ammo` read it: `true` (the default) counts the round currently being loaded
+    /// as a fraction, so the needle creeps between rounds instead of stepping; `false` counts whole
+    /// rounds and steps. Optional in the file.
+    #[serde(default = "yes")]
+    pub shell_progress: bool,
 }
 
 /// What a gun gauge reads.
@@ -382,12 +425,18 @@ pub(crate) struct GunGauge {
 #[serde(rename_all = "lowercase")]
 pub(crate) enum GunSource {
     /// The rounds in the group's magazines over their magazine size: empty is fully left, a full
-    /// magazine fully right, and while a round is being loaded the needle travels with it.
+    /// magazine fully right, and while a round is being loaded the needle travels with it
+    /// (`shell_progress: false` makes it step when the round lands instead).
     Magazine,
     /// The group's **current** ammo pool - whatever the guns are loaded with now - over what that
-    /// pool held when the battle started. Default HE is minted 9999 rounds, so its needle sits at
-    /// the top of the dial and only creeps; a bought type falls as it is fired.
+    /// pool held when the battle started. Kept for players who want it; the default lower pair reads
+    /// the target instead. Default HE is minted 9999 rounds, so this needle sits at the top of the
+    /// dial and only creeps, while a bought type falls as it is fired.
     Ammo,
+    /// The **target's** fuel, over its initial fuel - the number its x-ray panel used to print.
+    Fuel,
+    /// The **target's** FSS charges, over its capacity.
+    Fss,
 }
 
 impl GunSource {
@@ -396,6 +445,8 @@ impl GunSource {
         match self {
             GunSource::Magazine => "magazine",
             GunSource::Ammo => "ammo",
+            GunSource::Fuel => "fuel",
+            GunSource::Fss => "fss",
         }
     }
 }
@@ -435,14 +486,17 @@ fn gun_gauge(source: GunSource, group: u8, x: f32, y: f32, lamp: [f32; 2]) -> Gu
         scale: 0.75,
         sprite: String::from("avion_arrow_04"),
         lamp,
+        lerp: true,
+        shell_progress: true,
     }
 }
 
-/// The four `large` gun gauges: the two fire groups' magazines on top, their current ammo below.
+/// The four `large` gauges: the two fire groups' magazines stacked in the left column, the target's
+/// fuel and FSS charges stacked in the right one (so each pair reads as one instrument).
 ///
 /// The order is the layout's, not the game's: each gauge says which group and which pool it reads,
 /// so moving or swapping them is a config edit. The blinker under a magazine gauge lights while that
-/// group is reloading, the one under an ammo gauge while its pool is below 20 %.
+/// group is reloading, the one under any other gauge while its value is below 20 %.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct GunDials {
@@ -459,9 +513,9 @@ impl Default for GunDials {
             lamp_size: 13.0,
             gauges: [
                 gun_gauge(GunSource::Magazine, 0, 493.0, 161.0, [524.0, 187.0]),
-                gun_gauge(GunSource::Magazine, 1, 602.0, 162.0, [634.0, 187.0]),
-                gun_gauge(GunSource::Ammo, 0, 494.0, 228.0, [525.0, 255.0]),
-                gun_gauge(GunSource::Ammo, 1, 604.0, 228.0, [635.0, 255.0]),
+                gun_gauge(GunSource::Fuel, 0, 602.0, 162.0, [634.0, 187.0]),
+                gun_gauge(GunSource::Magazine, 1, 494.0, 228.0, [525.0, 255.0]),
+                gun_gauge(GunSource::Fss, 0, 604.0, 228.0, [635.0, 255.0]),
             ],
         }
     }
@@ -509,7 +563,7 @@ impl Lamp {
     }
 }
 
-/// The `large` cockpit's blinkers. All of them share one sprite and one colour.
+/// The `large` cockpit's blinkers. All of them share one sprite, one colour and one pulse.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Lamps {
@@ -518,11 +572,22 @@ pub(crate) struct Lamps {
     /// art's extents, so any art can be named.
     pub art_size: Option<f32>,
     pub colour: Colour,
+    /// `true` (the default) makes a lit lamp blink: the game's own `Color_SetPulsingAlpha` is asked
+    /// for the colour, which is the missile-warning blinker's on/off cycle. `false` keeps every lamp
+    /// steadily lit.
+    pub pulse: bool,
+    /// The blink's angular rate, radians per second: `10.0` is a 0.63 s cycle, half on, half off.
+    /// The vanilla HUD blinkers use 15 and 30.
+    pub pulse_rate: f32,
     /// The hottest engine reached `engine_temp_max`.
     pub temperature: Lamp,
     /// The game's own "ship on fire" flag.
     pub fire: Lamp,
-    /// A gun of the ship is reloading.
+    /// Your own fuel is running out - the blinker under the player's fuel dial. Lights below 20 %,
+    /// the same rule the target's fuel gauge uses.
+    pub fuel: Lamp,
+    /// A gun of the ship is reloading - the lamp at the far right of the frame. Off by default since
+    /// 1.5.0 (the user removed that blinker); `draw: true` brings it back.
     pub charge: Lamp,
 }
 
@@ -532,6 +597,8 @@ impl Default for Lamps {
             sprite: String::from("fire"),
             art_size: None,
             colour: Colour(0xffff_6030),
+            pulse: true,
+            pulse_rate: 10.0,
             temperature: Lamp {
                 draw: true,
                 at: [324.0, 313.0],
@@ -542,8 +609,13 @@ impl Default for Lamps {
                 at: [689.0, 313.0],
                 size: 13.0,
             },
-            charge: Lamp {
+            fuel: Lamp {
                 draw: true,
+                at: [403.0, 196.0],
+                size: 13.0,
+            },
+            charge: Lamp {
+                draw: false,
                 at: [934.0, 136.0],
                 size: 14.0,
             },
@@ -560,8 +632,10 @@ impl Lamps {
             Some(_) => default.art_size,
             None => None,
         };
+        finite(&mut lamps.pulse_rate, default.pulse_rate);
         lamps.temperature = lamps.temperature.sanitised(&default.temperature);
         lamps.fire = lamps.fire.sanitised(&default.fire);
+        lamps.fuel = lamps.fuel.sanitised(&default.fuel);
         lamps.charge = lamps.charge.sanitised(&default.charge);
         lamps
     }
@@ -671,7 +745,7 @@ mod tests {
     #[test]
     fn the_large_defaults_are_the_120_layout() {
         let layout = LargeLayout::default();
-        assert_eq!(layout.frame.sprite, "example2_panel");
+        assert_eq!(layout.frame.sprite, "avion_large");
         assert_eq!(layout.frame.above_panel, 38.0);
         assert_eq!(layout.frame.hotspot, None, "530,169 - the art's own centre");
         assert_eq!(layout.needle_art_offset, 180.0);
@@ -679,6 +753,10 @@ mod tests {
         assert_eq!(layout.windows.target, [675.0, 139.0, 187.0, 145.0]);
         assert_eq!(layout.windows.player, [4.0, 124.0, 210.0, 210.0]);
         assert_eq!(layout.windows.panel_size, [350.0, 300.0]);
+        assert_eq!(
+            layout.windows.oversize, 0.15,
+            "the panels are 15 % oversize"
+        );
 
         let dials = &layout.dials;
         assert_eq!((dials.thrust.x, dials.thrust.y), (74.0, 66.0), "RASHOD");
@@ -713,6 +791,14 @@ mod tests {
             (150.0, 330.0, 0.5)
         );
         assert_eq!(dials.fuel.sprite, "avion_arrow_07");
+        for dial in [
+            &dials.thrust,
+            &dials.altitude,
+            &dials.temperature,
+            &dials.fuel,
+        ] {
+            assert!(dial.lerp, "the needle glides unless asked not to");
+        }
 
         let engines = &layout.gun_dials;
         let places: Vec<(GunSource, u8, f32, f32, [f32; 2])> = engines
@@ -724,11 +810,11 @@ mod tests {
             places,
             vec![
                 (GunSource::Magazine, 0, 493.0, 161.0, [524.0, 187.0]),
-                (GunSource::Magazine, 1, 602.0, 162.0, [634.0, 187.0]),
-                (GunSource::Ammo, 0, 494.0, 228.0, [525.0, 255.0]),
-                (GunSource::Ammo, 1, 604.0, 228.0, [635.0, 255.0]),
+                (GunSource::Fuel, 0, 602.0, 162.0, [634.0, 187.0]),
+                (GunSource::Magazine, 1, 494.0, 228.0, [525.0, 255.0]),
+                (GunSource::Fss, 0, 604.0, 228.0, [635.0, 255.0]),
             ],
-            "the upper pair is the magazines, the lower pair the current ammo"
+            "the magazines stack in the left column, the target's fuel and FSS in the right"
         );
         assert_eq!(engines.lamp_size, 13.0);
         for gauge in &engines.gauges {
@@ -737,18 +823,32 @@ mod tests {
                 (-90.0, 180.0, 0.75)
             );
             assert_eq!(gauge.sprite, "avion_arrow_04");
+            assert!(gauge.lerp, "the needle glides unless asked not to");
+            assert!(gauge.shell_progress, "the ammo pool creeps with the reload");
         }
 
         let lamps = &layout.lamps;
         assert_eq!(lamps.sprite, "fire");
         assert_eq!(lamps.art_size, None, "32 x 32 read from the sprite");
         assert_eq!(lamps.colour, Colour(0xffff_6030));
+        assert!(lamps.pulse, "lit lamps blink like the missile warning");
+        assert_eq!(lamps.pulse_rate, 10.0);
         assert_eq!(lamps.temperature.at, [324.0, 313.0]);
         assert_eq!(lamps.temperature.size, 17.0);
         assert_eq!(lamps.fire.at, [689.0, 313.0]);
         assert_eq!(lamps.fire.size, 13.0);
+        assert_eq!(
+            lamps.fuel.at,
+            [403.0, 196.0],
+            "the player's fuel dial blinker (user, 2026-12-01)"
+        );
+        assert!(lamps.fuel.draw);
         assert_eq!(lamps.charge.at, [934.0, 136.0]);
         assert_eq!(lamps.charge.size, 14.0);
+        assert!(
+            !lamps.charge.draw,
+            "the right-most blinker is removed by request"
+        );
     }
 
     #[test]
@@ -879,6 +979,56 @@ mod tests {
     }
 
     #[test]
+    fn the_panels_are_drawn_15_percent_bigger_than_their_windows() {
+        let windows = Windows::default();
+        let drawn = windows.draw_scale(windows.player);
+        assert!((drawn - 0.69).abs() < 1e-4, "0.6 x 1.15");
+        let drawn = windows.draw_scale(windows.target);
+        assert!(
+            (drawn - (145.0 / 300.0) * 1.15).abs() < 1e-4,
+            "0.483 x 1.15"
+        );
+        // 0 fits exactly, and a negative oversize shrinks again - the number is taken as written.
+        let mut exact = windows.clone();
+        exact.oversize = 0.0;
+        assert!((exact.draw_scale(exact.player) - 0.6).abs() < 1e-4);
+        let mut small = windows.clone();
+        small.oversize = -0.5;
+        assert!((small.draw_scale(small.player) - 0.3).abs() < 1e-4);
+    }
+
+    #[test]
+    fn lerp_and_shell_progress_are_optional_and_can_be_off() {
+        // A dial written before 1.5.0 has no `lerp` and must still parse, gliding like it did.
+        let dial: Dial = serde_json::from_str(
+            r#"{ "draw": true, "x": 1.0, "y": 2.0, "start": 0.0, "sweep": 180.0,
+                 "scale": 1.0, "sprite": "avion_arrow_04" }"#,
+        )
+        .expect("parses");
+        assert!(dial.lerp);
+        let snapped: Dial = serde_json::from_str(
+            r#"{ "draw": true, "x": 1.0, "y": 2.0, "start": 0.0, "sweep": 180.0,
+                 "scale": 1.0, "sprite": "avion_arrow_04", "lerp": false }"#,
+        )
+        .expect("parses");
+        assert!(!snapped.lerp);
+
+        // The same for a gauge, plus its round-progress switch.
+        let gauge = |extra: &str| {
+            serde_json::from_str::<GunGauge>(&format!(
+                r#"{{ "draw": true, "source": "ammo", "group": 0, "x": 1.0, "y": 2.0,
+                     "start": -90.0, "sweep": 180.0, "scale": 0.75,
+                     "sprite": "avion_arrow_04", "lamp": [3.0, 4.0]{extra} }}"#
+            ))
+            .expect("parses")
+        };
+        let defaults = gauge("");
+        assert!(defaults.lerp && defaults.shell_progress);
+        let plain = gauge(r#", "lerp": false, "shell_progress": false"#);
+        assert!(!plain.lerp && !plain.shell_progress);
+    }
+
+    #[test]
     fn non_finite_numbers_fall_back_to_the_defaults() {
         let mut layout = LargeLayout::default();
         layout.dials.thrust.x = f32::NAN;
@@ -887,8 +1037,8 @@ mod tests {
         layout.gun_dials.gauges[3].lamp[1] = f32::NAN;
         layout.lamps.charge.size = f32::INFINITY;
         layout.lamps.art_size = Some(f32::NAN);
+        layout.lamps.pulse_rate = f32::NAN;
         assert_eq!(layout.sanitised(), LargeLayout::default());
-
         let mut small = SmallLayout::default();
         small.screen_cutout[0] = f32::NAN;
         small.dials.fuel.y = f32::INFINITY;

@@ -71,7 +71,10 @@ pub(crate) unsafe fn draw(panel_x: f32, panel_y: f32) {
         (&layout.dials.fuel, values.fuel),
     ];
     for (index, (dial, value)) in dials.into_iter().enumerate() {
-        let value = hud::needle(hud::NEEDLE_DIALS + index, value);
+        // The glide always runs so a gauge switched back to `lerp: true` resumes from the live
+        // value; `lerp: false` simply draws the target itself.
+        let smoothed = hud::needle(hud::NEEDLE_DIALS + index, value);
+        let value = if dial.lerp { smoothed } else { value };
         unsafe { hud::draw_dial(dial, layout.needle_art_offset, frame_x, frame_y, value) };
     }
 

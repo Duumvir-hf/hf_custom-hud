@@ -374,6 +374,35 @@ pub(crate) fn skip_trampoline(resume: usize) -> Trampoline {
     trampoline
 }
 
+/// The 14 `Text_DrawSingleLineFormat` (`0x14016f290`) calls inside `DrawBattleShipPanel`: TADS
+/// timer, FUEL, EVAC, FSS, the expendables and the rest of the panel's text.
+///
+/// Skipping them empties both x-ray panels without touching the functions that build the numbers
+/// (`Text_RightPadInteger`, `Gui_LookupStringByKey`, `Font_SetColor`), which keep the panel's own
+/// state machine intact - the same recipe as the `xray_skip` composites. Each entry is the call
+/// site and the five `CALL rel32` bytes Ghidra reads there, so a wrong build can never be patched
+/// blindly (trap: `patchy` byte checks are strict).
+pub(crate) const PANEL_TEXT_SITES: [(usize, [u8; 5]); 14] = [
+    (0x1_402f_ef0f, [0xe8, 0x7c, 0x03, 0xe7, 0xff]),
+    (0x1_402f_f17c, [0xe8, 0x0f, 0x01, 0xe7, 0xff]),
+    (0x1_402f_f345, [0xe8, 0x46, 0xff, 0xe6, 0xff]),
+    (0x1_402f_f3e8, [0xe8, 0xa3, 0xfe, 0xe6, 0xff]),
+    (0x1_402f_f5d6, [0xe8, 0xb5, 0xfc, 0xe6, 0xff]),
+    (0x1_402f_f713, [0xe8, 0x78, 0xfb, 0xe6, 0xff]),
+    (0x1_402f_f83f, [0xe8, 0x4c, 0xfa, 0xe6, 0xff]),
+    (0x1_402f_f96f, [0xe8, 0x1c, 0xf9, 0xe6, 0xff]),
+    (0x1_402f_fb19, [0xe8, 0x72, 0xf7, 0xe6, 0xff]),
+    (0x1_402f_fc5a, [0xe8, 0x31, 0xf6, 0xe6, 0xff]),
+    (0x1_402f_fdfe, [0xe8, 0x8d, 0xf4, 0xe6, 0xff]),
+    (0x1_402f_ff0a, [0xe8, 0x81, 0xf3, 0xe6, 0xff]),
+    (0x1_4030_007b, [0xe8, 0x10, 0xf2, 0xe6, 0xff]),
+    (0x1_4030_0195, [0xe8, 0xf6, 0xf0, 0xe6, 0xff]),
+];
+
+/// Where `Text_DrawSingleLineFormat` lives; the entries above must all reach it.
+#[cfg(test)]
+const TEXT_DRAW: usize = 0x1_4016_f290;
+
 /// **Diagnostic only** (`probe_draws`): names the draw that paints the panels' backdrop.
 ///
 /// `Gfx_QuadSetGeometry` (`0x1401720e0`) is the single place a sprite draw's geometry is built -
@@ -574,6 +603,14 @@ pub(crate) const OFF_THRUSTERS: usize = 0x1390;
 pub(crate) const OFF_HULL_Y: usize = 0x1844;
 pub(crate) const OFF_FUEL_TOTAL: usize = 0x1638;
 pub(crate) const OFF_FUEL_INIT: usize = 0x1994;
+/// The player creature's target: `DrawBattleShipPanel`'s mode 3 follows `*[player_ship + 0xb00]`
+/// (Ghidra `field14_0xaf8.node`, verified at `0x1402fe0b6`), so the enemy panel shows exactly the
+/// ship this pointer names.
+pub(crate) const OFF_TARGET_CREATURE: usize = 0xb00;
+/// `m_tele_fss_total` and `m_tele_fss_capacity` - floats both: `Creature_AccumulatePartStats` adds
+/// them with `ADDSS` and the panel reads the capacity with `MOVSS`.
+pub(crate) const OFF_FSS_TOTAL: usize = 0x16a8;
+pub(crate) const OFF_FSS_CAPACITY: usize = 0x16ac;
 pub(crate) const LINK_STRIDE: usize = 0x18;
 /// A part's temperature (`Body_ThermalStep`'s `T`).
 pub(crate) const OFF_PART_TEMPERATURE: usize = 0x2ec;
@@ -1007,6 +1044,33 @@ const HGE_OBJECT: usize = 0x1_43a1_19e0;
 /// The application clock, in seconds, at `HGE + 0xd68` (an `f32`; pausing freezes it).
 const HGE_CLOCK: usize = 0xd68;
 
+/// `Color_SetPulsingAlpha` (`0x14021c720`): the game's own blinker colour. It returns
+/// `(alpha << 24) | rgb`, where the alpha is `Math_OscillateSin(rate, 0, 1, 0)` rounded to 0 or 1 -
+/// the on/off cycle the missile-warning blinker and the battle HUD's own lamps use.
+const COLOR_PULSING_ALPHA: usize = 0x1_4021_c720;
+
+type PulsingAlphaFn = unsafe extern "win64" fn(u32, f32) -> u32;
+
+/// A blinker's colour for this frame: `None` means the vanilla cycle has it switched off.
+///
+/// `rgb` is the configured lamp colour (its own alpha is ignored); `rate` is the oscillator's
+/// angular rate in radians per second. A rate that is not above 0 keeps the lamp steadily lit
+/// rather than silently dark. The game helper runs on wall-clock time like every vanilla blinker,
+/// which is exactly the effect being reused.
+pub(crate) fn blink_colour(rgb: u32, rate: f32) -> Option<u32> {
+    if !(rate > 0.0) || !rate.is_finite() {
+        return Some(rgb);
+    }
+    let pulsing: PulsingAlphaFn = unsafe { std::mem::transmute(COLOR_PULSING_ALPHA) };
+    let colour = unsafe { pulsing(rgb & 0x00ff_ffff, rate) };
+    is_lit(colour).then_some(rgb)
+}
+
+/// True while the blinking half of the oscillator is on.
+fn is_lit(argb: u32) -> bool {
+    argb >> 24 != 0
+}
+
 /// The application clock, or `NaN` before the HGE object exists.
 ///
 /// Every gameplay timer in this mod uses it: the needle smoothing and the reload display must stop
@@ -1163,16 +1227,36 @@ pub(crate) unsafe fn draw_dial(
     };
 }
 
-/// Loads one media sprite by name, or logs and returns `None` (the caller latches its own failure).
+/// The frames that have a separate English build, keyed by the name a layout asks for.
+///
+/// Vanilla uses the same `_eng` suffix for its own localised media (`desk_back_eng`,
+/// `title_continue_eng`), so the English dashboard follows it. Only the frames carry text; the
+/// needles and lamps do not.
+const ENGLISH_ART: [(&str, &str); 2] = [
+    ("avion_main", "avion_main_eng"),
+    ("avion_large", "avion_large_eng"),
+];
+
+/// The English name for `name`, if that frame is localised.
+fn english_art(name: &str) -> Option<&'static str> {
+    ENGLISH_ART
+        .iter()
+        .find(|(base, _)| *base == name)
+        .map(|(_, english)| *english)
+}
+
+/// Loads one animation by name without logging; `None` when the media ships no such name.
 ///
 /// # Safety
 ///
-/// Game thread; the name must be a NUL-terminated string from a shipped `.res` file.
-pub(crate) unsafe fn load_sprite(name: &[u8], label: &str) -> Option<usize> {
+/// Game thread, inside the battle renderer; the media tables must be loaded.
+unsafe fn load_named(name: &str) -> Option<usize> {
     let load: SpriteLoadFn = unsafe { std::mem::transmute(SPRITE_LOAD) };
-    let sprite = unsafe { load(name.as_ptr() as *const c_char, 0, WHITE) };
+    let mut terminated = Vec::with_capacity(name.len() + 1);
+    terminated.extend_from_slice(name.as_bytes());
+    terminated.push(0);
+    let sprite = unsafe { load(terminated.as_ptr() as *const c_char, 0, WHITE) };
     if sprite == 0 {
-        log::warn!("hf_dynamic_hud: sprite '{label}' not found; that gauge is not drawn");
         None
     } else {
         Some(sprite)
@@ -1186,6 +1270,9 @@ static SPRITE_CACHE: Mutex<Vec<(String, Option<usize>)>> = Mutex::new(Vec::new()
 
 /// Resolves one animation name (`avion_arrow_04`, `fire`, ...) to its live media sprite.
 ///
+/// On an English install the localised frames are tried first (`ENGLISH_ART`), so a layout only has
+/// to name the artwork once; a missing English frame falls back to that same name.
+///
 /// # Safety
 ///
 /// Game thread, inside the battle renderer.
@@ -1198,10 +1285,24 @@ pub(crate) unsafe fn sprite(name: &str) -> Option<usize> {
     if let Some((_, sprite)) = cache.iter().find(|(known, _)| known == name) {
         return *sprite;
     }
-    let mut terminated = Vec::with_capacity(name.len() + 1);
-    terminated.extend_from_slice(name.as_bytes());
-    terminated.push(0);
-    let sprite = unsafe { load_sprite(&terminated, name) };
+
+    let mut found = None;
+    if crate::lang::english() {
+        if let Some(english) = english_art(name) {
+            found = unsafe { load_named(english) };
+            if found.is_none() {
+                log::info!("hf_dynamic_hud: no '{english}' art; drawing '{name}' instead");
+            }
+        }
+    }
+    let sprite = match found {
+        Some(sprite) => Some(sprite),
+        None => unsafe { load_named(name) },
+    };
+    if sprite.is_none() {
+        log::warn!("hf_dynamic_hud: sprite '{name}' not found; that gauge is not drawn");
+    }
+
     cache.push((String::from(name), sprite));
     sprite
 }
@@ -1344,6 +1445,12 @@ pub(crate) struct ShipValues {
     pub(crate) hottest: f32,
     /// `m_tele_fuel_total / m_init_fuel`.
     pub(crate) fuel: f32,
+    /// The target creature the enemy panel shows, or 0 when the battle has no target.
+    pub(crate) target: usize,
+    /// The target's `m_tele_fuel_total / m_init_fuel` - exactly what its FUEL text printed.
+    pub(crate) enemy_fuel: f32,
+    /// The target's `m_tele_fss_total / m_tele_fss_capacity` (FSS charges left).
+    pub(crate) enemy_fss: f32,
 }
 
 impl Default for ShipValues {
@@ -1354,8 +1461,59 @@ impl Default for ShipValues {
             temperature: 0.0,
             hottest: 0.0,
             fuel: 0.0,
+            target: 0,
+            enemy_fuel: 0.0,
+            enemy_fss: 0.0,
         }
     }
+}
+
+/// The player creature's target (the ship `DrawBattleShipPanel` mode 3 draws), or 0.
+///
+/// # Safety
+///
+/// `ship` is the live player creature (or 0).
+pub(crate) unsafe fn target_ship(ship: usize) -> usize {
+    if ship < 0x1_0000 || !mem::readable(ship + OFF_TARGET_CREATURE, 8) {
+        return 0;
+    }
+    let target = unsafe { rd::<usize>(ship + OFF_TARGET_CREATURE) };
+    if target >= 0x1_0000 && mem::readable(target + OFF_FSS_CAPACITY, 4) {
+        target
+    } else {
+        0
+    }
+}
+
+/// A creature's fuel as `total / initial`, the fraction its panel text prints.
+///
+/// # Safety
+///
+/// `ship` must be a live creature (or 0, which reads 0).
+pub(crate) unsafe fn ship_fuel(ship: usize) -> f32 {
+    if ship < 0x1_0000
+        || !mem::readable(ship + OFF_FUEL_TOTAL, 8)
+        || !mem::readable(ship + OFF_FUEL_INIT, 4)
+    {
+        return 0.0;
+    }
+    let total = unsafe { rd::<f64>(ship + OFF_FUEL_TOTAL) };
+    let initial = unsafe { rd::<f32>(ship + OFF_FUEL_INIT) } as f64;
+    fraction_64(total, initial)
+}
+
+/// A creature's FSS charges as `m_tele_fss_total / m_tele_fss_capacity`.
+///
+/// # Safety
+///
+/// `ship` must be a live creature (or 0, which reads 0).
+pub(crate) unsafe fn ship_fss(ship: usize) -> f32 {
+    if ship < 0x1_0000 || !mem::readable(ship + OFF_FSS_TOTAL, 8) {
+        return 0.0;
+    }
+    let total = unsafe { rd::<f32>(ship + OFF_FSS_TOTAL) };
+    let capacity = unsafe { rd::<f32>(ship + OFF_FSS_CAPACITY) };
+    fraction(total, capacity)
 }
 
 /// # Safety
@@ -1380,15 +1538,17 @@ pub(crate) unsafe fn ship_values() -> ShipValues {
 
     let (engine_temp, hottest) = unsafe { engine_temperatures(ship) };
 
-    let fuel_total = unsafe { rd::<f64>(ship + OFF_FUEL_TOTAL) };
-    let fuel_init = unsafe { rd::<f32>(ship + OFF_FUEL_INIT) } as f64;
+    let target = unsafe { target_ship(ship) };
 
     ShipValues {
         thrust: fraction(bank_one_force + bank_two_force, max_thrust),
         altitude: fraction(high_y - hull_y, high_y - low_y),
         temperature: fraction(engine_temp, config.engine_temp_max),
         hottest: if hottest.is_finite() { hottest } else { 0.0 },
-        fuel: fraction_64(fuel_total, fuel_init),
+        fuel: unsafe { ship_fuel(ship) },
+        target,
+        enemy_fuel: unsafe { ship_fuel(target) },
+        enemy_fss: unsafe { ship_fss(target) },
     }
 }
 
@@ -1716,7 +1876,45 @@ mod tests {
         assert_eq!(OFF_HULL_Y, 0x1844);
         assert_eq!(OFF_FUEL_TOTAL, 0x1638);
         assert_eq!(OFF_FUEL_INIT, 0x1994);
+        assert_eq!(OFF_TARGET_CREATURE, 0xb00);
+        assert_eq!(OFF_FSS_TOTAL, 0x16a8);
+        assert_eq!(OFF_FSS_CAPACITY, 0x16ac);
         assert_eq!(OFF_PART_TEMPERATURE, 0x2ec);
         assert_eq!(LINK_STRIDE, 0x18);
+    }
+
+    #[test]
+    fn the_panel_text_sites_all_reach_the_text_draw() {
+        // Each entry is a `CALL rel32` whose displacement must land on
+        // `Text_DrawSingleLineFormat`; a wrong site would patch an unrelated instruction away.
+        for (site, bytes) in PANEL_TEXT_SITES {
+            assert_eq!(bytes[0], 0xe8, "{site:#x} is a near call");
+            let displacement = i32::from_le_bytes(bytes[1..].try_into().unwrap()) as isize;
+            let target = (site + 5) as isize + displacement;
+            assert_eq!(
+                target as usize, TEXT_DRAW,
+                "{site:#x} calls the wrong function"
+            );
+        }
+        // No two sites share an address (a duplicated line would be patched twice).
+        for (index, (site, _)) in PANEL_TEXT_SITES.iter().enumerate() {
+            assert!(
+                PANEL_TEXT_SITES
+                    .iter()
+                    .skip(index + 1)
+                    .all(|(other, _)| other != site),
+                "{site:#x} appears twice"
+            );
+        }
+    }
+
+    #[test]
+    fn the_blinker_is_off_only_when_the_vanilla_alpha_is_zero() {
+        assert!(is_lit(0xff00_0000));
+        assert!(is_lit(0x0000_0001 | 0xff00_0000));
+        assert!(!is_lit(0x0012_3456));
+        // A rate that cannot oscillate leaves the lamp steadily lit instead of silently dark.
+        assert_eq!(blink_colour(0xffff_6030, 0.0), Some(0xffff_6030));
+        assert_eq!(blink_colour(0xffff_6030, f32::NAN), Some(0xffff_6030));
     }
 }

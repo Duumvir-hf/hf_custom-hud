@@ -11,19 +11,23 @@
 //! * the **player's own** x-ray sits in the 210 x 210 window at (4, 124);
 //! * РАСХОД (74, 66), altitude (271, 156), engine temperature (274, 271) with its overheat blinker
 //!   at (324, 313) and fuel (367, 160) - the gauge the art labels `MW`;
-//! * the four gun gauges at (493, 161), (602, 162) on the upper row and (494, 228), (604, 228) on
-//!   the lower one, with 13 px blinkers just below each: **upper row = the two fire groups'
-//!   magazines, lower row = their current ammo pool** (`guns.rs`);
-//! * the fire blinker (689, 313) and the «ЗАРЯД» lamp (934, 136).
+//! * four gauges at (493, 161), (602, 162) on the upper row and (494, 228), (604, 228) on the lower
+//!   one, with 13 px blinkers just below each: **upper row = the two fire groups' magazines, lower
+//!   row = the target's fuel and FSS charges** (`guns.rs`, `hud::ship_values`);
+//! * the fire blinker (689, 313). The «ЗАРЯД» lamp (934, 136) is still configurable but off by
+//!   default since 1.5.0.
 //!
 //! The ship panels are drawn **over** the frame art (as the game's own level-data HUD does), and by
 //! default **additively** - the stock battle panels use `0x10` too, so a panel contributes only its
 //! bright content and not the dark backdrop its 350 x 300 render target carries. Each panel is
-//! scaled uniformly to fit its window. `xray_background: true` puts them back in the opaque pass,
-//! where the panel's own backdrop covers the art's screen.
+//! scaled uniformly to `large.windows.oversize` (15 % by default) larger than its window fits and
+//! centred there, so it spills a little onto the art around the window. `xray_background: true` puts
+//! them back in the opaque pass, where the panel's own backdrop covers the art's screen.
 //!
-//! Every needle is smoothed by `hud::needle` (one 0.1 s glide per gauge), so a magazine that empties
-//! in a burst sweeps down and climbs back with the reload rather than snapping.
+//! Every needle is smoothed by `hud::needle` (one 0.1 s glide per gauge) unless its `lerp` is
+//! `false`, so a magazine that empties in a burst sweeps down and climbs back with the reload rather
+//! than snapping. A lit blinker is drawn only on the lit half of the vanilla pulse
+//! (`hud::blink_colour`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -39,6 +43,7 @@ const OFF_FIRE_FLAG: usize = 0x1658;
 const AMMO_LOW: f32 = 0.2;
 
 static LOGGED_VALUES: AtomicBool = AtomicBool::new(false);
+static LOGGED_TARGET: AtomicBool = AtomicBool::new(false);
 static LOGGED_PASSES: AtomicBool = AtomicBool::new(false);
 static LOGGED_LAMP_PASS: AtomicBool = AtomicBool::new(false);
 static LOGGED_FRAME: AtomicBool = AtomicBool::new(false);
@@ -146,7 +151,8 @@ pub(crate) unsafe fn draw(panel_x: f32, panel_y: f32, player_sprite: usize, enem
         (&layout.dials.fuel, values.fuel),
     ];
     for (index, (dial, value)) in large.into_iter().enumerate() {
-        let value = hud::needle(hud::NEEDLE_DIALS + index, value);
+        let smoothed = hud::needle(hud::NEEDLE_DIALS + index, value);
+        let value = if dial.lerp { smoothed } else { value };
         unsafe { hud::draw_dial(dial, layout.needle_art_offset, frame_x, frame_y, value) };
     }
 
@@ -164,8 +170,15 @@ pub(crate) unsafe fn draw(panel_x: f32, panel_y: f32, player_sprite: usize, enem
             if !gauge.draw {
                 continue;
             }
-            let target = group_of(&groups, gauge).fraction(gauge.source);
-            let value = hud::needle(hud::NEEDLE_GUNS + index, target);
+            let target = match gauge.source {
+                GunSource::Magazine | GunSource::Ammo => {
+                    group_of(&groups, gauge).value(gauge.source, gauge.shell_progress)
+                }
+                GunSource::Fuel => values.enemy_fuel,
+                GunSource::Fss => values.enemy_fss,
+            };
+            let smoothed = hud::needle(hud::NEEDLE_GUNS + index, target);
+            let value = if gauge.lerp { smoothed } else { target };
             unsafe {
                 hud::draw_needle(
                     &gauge.sprite,
@@ -216,10 +229,22 @@ pub(crate) unsafe fn draw(panel_x: f32, panel_y: f32, player_sprite: usize, enem
         if let Some(sprite) = unsafe { hud::sprite(&layout.lamps.sprite) } {
             let art = lamp_art_size(&layout.lamps, sprite);
             let colour = layout.lamps.colour.0;
+            let pulse = layout.lamps.pulse;
+            let pulse_rate = layout.lamps.pulse_rate;
             let lamp = |lamp: &Lamp| {
                 if !lamp.draw {
                     return;
                 }
+                // The vanilla on/off blink: `Color_SetPulsingAlpha` rounds its own sine to 0 or 1,
+                // so a lamp is either drawn or skipped - never faded or ghosted.
+                let colour = if pulse {
+                    match hud::blink_colour(colour, pulse_rate) {
+                        Some(colour) => colour,
+                        None => return,
+                    }
+                } else {
+                    colour
+                };
                 unsafe {
                     hud::render_scaled_colored_blend(
                         sprite,
@@ -242,7 +267,13 @@ pub(crate) unsafe fn draw(panel_x: f32, panel_y: f32, player_sprite: usize, enem
                         // Loading a round: the magazine needle is climbing.
                         GunSource::Magazine => group.reloading,
                         // The current ammo pool is running out.
-                        GunSource::Ammo => group.ammo_active && group.ammo < AMMO_LOW,
+                        GunSource::Ammo => {
+                            group.ammo_active
+                                && group.value(GunSource::Ammo, gauge.shell_progress) < AMMO_LOW
+                        }
+                        // The target's fuel or FSS charges are running out.
+                        GunSource::Fuel => values.target != 0 && values.enemy_fuel < AMMO_LOW,
+                        GunSource::Fss => values.target != 0 && values.enemy_fss < AMMO_LOW,
                     };
                     if lit {
                         lamp(&Lamp {
@@ -254,12 +285,16 @@ pub(crate) unsafe fn draw(panel_x: f32, panel_y: f32, player_sprite: usize, enem
                 }
             }
             if ship >= 0x1_0000 {
-                if values.hottest >= config.engine_temp_max {
+                if values.hottest >= config.overheat_lamp_temp {
                     lamp(&layout.lamps.temperature);
                 }
                 // SAFETY: the ship is a live creature (the panel hook only runs in a battle).
                 if unsafe { hud::rd::<u8>(ship + OFF_FIRE_FLAG) } != 0 {
                     lamp(&layout.lamps.fire);
+                }
+                // The player's own fuel, on the same 20 % rule as the target's fuel gauge.
+                if values.fuel < AMMO_LOW {
+                    lamp(&layout.lamps.fuel);
                 }
                 // The «ЗАРЯД» lamp is the whole ship, not one group: the vanilla panel's reload
                 // tell is "a gun is reloading", which is what the game's own reset walks.
@@ -274,12 +309,22 @@ pub(crate) unsafe fn draw(panel_x: f32, panel_y: f32, player_sprite: usize, enem
         unsafe { lamps.finish() };
     }
 
+    if config.verbose_logging && values.target != 0 && !LOGGED_TARGET.swap(true, Ordering::Relaxed)
+    {
+        log::info!(
+            "hf_dynamic_hud: target 0x{:x} first seen: fuel {:.3} of full, FSS {:.3} of capacity",
+            values.target,
+            values.enemy_fuel,
+            values.enemy_fss,
+        );
+    }
+
     if config.verbose_logging && !LOGGED_VALUES.swap(true, Ordering::Relaxed) {
         log::info!(
             "hf_dynamic_hud: large dashboard frame at ({frame_x:.0}, {frame_y:.0}) for panel \
              ({panel_x:.0}, {panel_y:.0}); values {:.3} / {:.3} / {:.3} / {:.3} \
              (thrust / altitude / engine temp / fuel); gun groups magazine {:.3}/{:.3}, ammo \
-             {:.3}/{:.3}",
+             {:.3}/{:.3}; target 0x{:x} fuel {:.3}, FSS {:.3}",
             values.thrust,
             values.altitude,
             values.temperature,
@@ -288,6 +333,9 @@ pub(crate) unsafe fn draw(panel_x: f32, panel_y: f32, player_sprite: usize, enem
             groups[1].magazine,
             groups[0].ammo,
             groups[1].ammo,
+            values.target,
+            values.enemy_fuel,
+            values.enemy_fss,
         );
     }
 }
@@ -324,7 +372,7 @@ unsafe fn draw_panel(
     if sprite < 0x1_0000 {
         return;
     }
-    let scale = windows.fit_scale(window);
+    let scale = windows.draw_scale(window);
     let drawn = (windows.panel_size[0] * scale, windows.panel_size[1] * scale);
     let top_left = (
         window[0] + (window[2] - drawn.0) * 0.5,
@@ -401,8 +449,14 @@ mod tests {
         let mut gauge = crate::layout::GunDials::default().gauges[0].clone();
         assert_eq!(group_of(&groups, &gauge).guns, 0);
         gauge.group = 7;
-        assert_eq!(group_of(&groups, &gauge).fraction(gauge.source), 0.0);
+        assert_eq!(
+            group_of(&groups, &gauge).value(gauge.source, gauge.shell_progress),
+            0.0
+        );
         gauge.source = GunSource::Ammo;
-        assert_eq!(group_of(&groups, &gauge).fraction(gauge.source), 0.0);
+        assert_eq!(
+            group_of(&groups, &gauge).value(gauge.source, gauge.shell_progress),
+            0.0
+        );
     }
 }

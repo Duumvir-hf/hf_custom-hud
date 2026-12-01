@@ -8,10 +8,10 @@
 //!   gauge machinery are still in 1.163, but the frame itself was dropped from the code - no
 //!   executable string references `avion_main`.
 //! * `large` - the earlier cockpit: a 1060 x 338 frame at the bottom-left with РАСХОД, altitude,
-//!   engine temperature, MW and fuel dials, four gun gauges (the two fire groups' magazines and
-//!   special ammo) and five lamps. None of its artwork ships, so it is shipped as
-//!   `Media/Tex/Midground6.png` (declared by `Media/Tex/Midground6.res`, a file `media.res` already
-//!   includes but vanilla leaves out).
+//!   engine temperature, MW and fuel dials, four gauges (the two fire groups' magazines and the
+//!   target's fuel and FSS charges) and the overheat and fire lamps. None of its artwork ships, so
+//!   it is shipped as `Media/Tex/Midground6.png` (declared by `Media/Tex/Midground6.res`, a file
+//!   `media.res` already includes but vanilla leaves out).
 //! * `vanilla` - nothing is drawn and no hook is installed: the battle HUD stays stock.
 //!
 //! The dashboards hang off the same detour - the left battle ship panel blit (`0x1403090fc`), which
@@ -27,6 +27,7 @@ mod config;
 mod example2;
 mod guns;
 mod hud;
+mod lang;
 mod layout;
 mod mem;
 
@@ -160,6 +161,46 @@ unsafe fn install(config: &config::Config) -> Result<(), String> {
                          without it"
                     ),
                 }
+            }
+        }
+
+        // `xray_text: false` empties both x-ray panels: the 14 text draws inside
+        // `DrawBattleShipPanel` are skipped, so only the schematics remain (the target fuel/FSS
+        // numbers move onto the lower gauge pair). All 14 sites are verified first, because a
+        // half-stripped panel would be worse than either state; a mismatch leaves the text alone
+        // and keeps the dashboard.
+        if !config.xray_text {
+            let mut complete = true;
+            for (address, bytes) in hud::PANEL_TEXT_SITES.iter() {
+                if let Err(error) = wait_for(*address, bytes) {
+                    log::warn!(
+                        "hf_dynamic_hud: xray_text off, but the panel text could not be verified: \
+                         {error}; the panels keep their text"
+                    );
+                    complete = false;
+                    break;
+                }
+            }
+            if complete {
+                for (address, bytes) in hud::PANEL_TEXT_SITES.iter() {
+                    // SAFETY: the call bytes were verified above.
+                    match unsafe {
+                        session.detour_trampoline(
+                            *address,
+                            bytes.len(),
+                            hud::skip_trampoline(*address + bytes.len()),
+                        )
+                    } {
+                        Ok(_) => {}
+                        Err(error) => {
+                            return Err(format!("panel text skip not prepared: {error}"));
+                        }
+                    }
+                }
+                log::info!(
+                    "hf_dynamic_hud: xray_text off - all {} ship-panel text draws are skipped",
+                    hud::PANEL_TEXT_SITES.len()
+                );
             }
         }
     }
@@ -305,11 +346,15 @@ unsafe extern "C" fn init() -> bool {
     }
 
     let config = config::load();
+    // The language decides which frame art the dashboard asks for (`avion_main_eng`, ...), so it
+    // has to be known before the first draw - which is also before any hook exists.
+    lang::detect();
     for (key, _) in &config.unknown {
         log::warn!(
             "hf_dynamic_hud: ignoring unknown config key '{key}' - valid keys: enabled, \
-             dashboard, engine_temp_max, afterburner_multiplier, frame_offset_x, frame_offset_y, \
-             xray_background, xray_skip, xray_clear, verbose_logging, probe_draws, small, large"
+             dashboard, engine_temp_max, overheat_lamp_temp, afterburner_multiplier, frame_offset_x, \
+             frame_offset_y, needle_smoothing_seconds, xray_background, xray_skip, xray_clear, \
+             xray_text, verbose_logging, probe_draws, small, large"
         );
     }
     if !config.enabled {
@@ -350,8 +395,8 @@ unsafe extern "C" fn init() -> bool {
     }
     log::info!(
         "hf_dynamic_hud: dashboard '{}', engine temp full scale {:.0}, afterburner x{:.2}, frame \
-         offset ({:.0}, {:.0}), x-ray panel backdrop {}, composite skip {}, panel clear {}, \
-         verbose={}",
+         offset ({:.0}, {:.0}), x-ray panel backdrop {}, composite skip {}, panel clear {}, panel \
+         text {}, verbose={}",
         config.dashboard.name(),
         config.engine_temp_max,
         config.afterburner_multiplier,
@@ -360,6 +405,7 @@ unsafe extern "C" fn init() -> bool {
         if config.xray_background { "on" } else { "off" },
         config.xray_skip.name(),
         config.xray_clear.name(),
+        if config.xray_text { "on" } else { "off" },
         config.verbose_logging
     );
     if config.probe_draws {
