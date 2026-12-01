@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.7.0 - 2026-12-01
+
+**The English frame ships.** `Midground6` now carries both `large` frames - the Russian `avion_large`
+at `rect 0,0,1060,338` and `avion_large_eng` at `0,339` - in the same 4096 x 4096 atlas, so an English
+install (see 1.6.0's language detection) draws a fully English cockpit instead of falling back to the
+Russian art. No code change beyond the version string; the DLL is otherwise 1.6.0.
+
+* `Midground6.res`: **`example2_panel` is gone** - the pre-1.5.0 alias is replaced by
+  `avion_large` (the default `large.frame.sprite`) + `avion_large_eng`. A hand-written config naming
+  `example2_panel` must switch to `avion_large`.
+* The PNG grew to 1 410 505 B (two frames stacked in the top-left corner of the 4096² canvas).
+* Artifacts: 57 tests, DLL
+  `EEDF5CE4011A047BC54C9729298C8D92A309FAE7127E6EA9B5A1A21E0736595E` (550 912 B), shipped config
+  unchanged (`0DA9DE34…418BA94D`), `Midground6.png` `8BB06321…4CAE336`,
+  `Midground6.res` `B5CB9679…0E57880`.
+
 ## 1.6.0 - 2026-12-01
 
 **Two fixes from a play check: the player's fuel dial gets its own low-fuel blinker, and the

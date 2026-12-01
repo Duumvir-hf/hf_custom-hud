@@ -92,7 +92,8 @@ with **no edit to any game file**; if you never select `large`, they are simply 
 loads the animation when it draws that dashboard, so a missing pair disables `large` with one log
 line and leaves `small` working.)
 
-The PNG is a **4096 × 4096 atlas with the 1060 × 338 frame in its top-left corner**, because every
+That PNG is a **4096 × 4096 atlas with the two 1060 × 338 frames stacked in its top-left corner**
+(`avion_large` at `0,0` and its English counterpart `avion_large_eng` at `0,339`), because every
 `Media/Tex/*.png` is folded into the game's texture-slice array at that size: a smaller standalone
 image there is resampled to 4096² and comes back as a magnified crop of itself.
 
@@ -150,7 +151,7 @@ file spells both layouts out in full, so copying a dial object out of it is the 
 | key | dashboard | meaning |
 |---|---|---|
 | `frame.draw` | both | draw the frame art at all; `false` leaves only the gauges |
-| `frame.sprite` | both | the frame animation (`"avion_main"` / `"example2_panel"`) |
+| `frame.sprite` | both | the frame animation (`"avion_main"` / `"avion_large"`) |
 | `frame.hotspot` | both | the point of the art placed at the frame position; `null` uses the sprite's own hotspot, which is what the game's code does |
 | `frame.above_panel` | `large` | how far the frame's top edge sits above the ship panel's, in pixels |
 | `screen_cutout` | `small` | where the stock 350 × 300 ship panel shows through the art, relative to the frame's top-left |
@@ -201,8 +202,9 @@ keeps the lamps steadily lit.
 
 Any animation in the game's `.res` files can be named, for example `avion_main`, `avion_arrow_01` …
 `avion_arrow_09` and `avion_arrow_clock_01/02` from `Midground1`/`Midground2`, the `fire` glow from
-`Midground2`, and `example2_panel` from this mod's own `Media/Tex/Midground6.res`. A name that does
-not exist logs once and skips that one gauge.
+`Midground2`, and `avion_large` / `avion_large_eng` from this mod's own `Media/Tex/Midground6.res`. A
+name that does not exist logs once and skips that one gauge. On an English install the two frames are
+asked for as `avion_main_eng` / `avion_large_eng` first, falling back to the name in the config.
 
 ### Rules that keep a typo visible
 
@@ -224,17 +226,17 @@ disables its dashboard.
   something else.
 * **The `small` frame's bottom edge sits a few pixels below the screen**, exactly like the
   pre-release build.
-* The `small` frame is drawn from the sprites already in `Midground4`. The `large` frame is a
-  hand-cleaned reconstruction of pre-release HighFleet cockpit art, shipped with this mod as
-  `Media/Tex/Midground6.png` (a 4096² atlas holding it in the top-left corner) and declared by
-  `Media/Tex/Midground6.res`.
+* The `small` frame is drawn from the sprites already in `Midground4`. The `large` frames are
+  hand-cleaned reconstructions of pre-release HighFleet cockpit art, shipped with this mod as
+  `Media/Tex/Midground6.png` (a 4096² atlas holding the Russian frame at `0,0` and the English one at
+  `0,339`) and declared by `Media/Tex/Midground6.res`.
 * **Language.** The mod reads the game's own setting once at startup from `Config.ini` next to the
   executable (`CORE_LANGUAGE=1` = Russian, `0` or no line = English) and, on an English install, asks
   for the English frame art first: `avion_large_eng` for the `large` dashboard and `avion_main_eng`
-  for `small` — the same `_eng` suffix the game uses for its own localised media. If that artwork is
-  not shipped, the Russian frame is drawn instead, so nothing disappears. Needles, gauges and lamps
-  carry no text and never change. A language change applies on the next launch, because the sprite
-  is resolved once per session.
+  for `small` — the same `_eng` suffix the game uses for its own localised media. English art ships for
+  `large`; the `small` frame has no English version yet, so there it draws the Russian one instead of
+  disappearing. Needles, gauges and lamps carry no text and never change. A language change applies on
+  the next launch, because the sprite is resolved once per session.
 
 ## Log
 

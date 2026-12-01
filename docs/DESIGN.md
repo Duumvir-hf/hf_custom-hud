@@ -179,15 +179,17 @@ everything else is the same hook, shader and blend recipe as §2-§4.
 
 ### 7.1 The texture
 
-`Media/Tex/Midground6.png` is a **4096 x 4096 atlas** with the 1060 x 338 frame at 1:1 in its
-top-left corner (the rest is fully transparent; the file is ~700 KB). That size is not optional:
+`Media/Tex/Midground6.png` is a **4096 x 4096 atlas** holding two 1060 x 338 frames at 1:1 stacked from
+the top-left corner - `avion_large` at `0,0` and `avion_large_eng` at `0,339` (the rest is fully
+transparent; the file is ~1.4 MB). That size is not optional:
 `Init_HGE` builds the game's texture-**slice array** from `Media/Tex/*.png`, and a slice is
 4096 x 4096, so any other size is resampled into that box. The first two `large` builds shipped the
 bare 1060 x 338 PNG; the sprite then came back wrapped as an array slice reporting 4096 x 4096, the
 Animation's rect turned into UV `1060/4096 x 338/4096`, and the frame drew as a magnified crop of its
 own top-left corner (the play screenshots show exactly the plate-with-screws strip of the art).
 
-`Media/Tex/Midground6.res` declares the pair:
+`Media/Tex/Midground6.res` declares both animations over the one texture (rect and hotspot identical,
+only `rect`'s `y` differs):
 
 ```
 Texture Midground6
@@ -195,14 +197,24 @@ Texture Midground6
  filename = Media/Tex/Midground6.png
  resgroup = 0
 }
-Animation example2_panel
+Animation avion_large
 {
  texture = Midground6
  rect = 0,0,1060,338
  hotspot = 530,169
  ...
 }
+Animation avion_large_eng
+{
+ texture = Midground6
+ rect = 0,339,1060,338
+ hotspot = 530,169
+ ...
+}
 ```
+
+The pre-1.5.0 alias `example2_panel` is **gone** as of 1.7.0 - a hand-written config naming it must say
+`avion_large` (which is the default).
 
 `Media/media.res` line 50 already says `Include Media/Tex/Midground6.res`, and vanilla ships no such
 file - the include simply fails silently today. Dropping the pair in therefore needs **no edit to a
@@ -595,7 +607,7 @@ install it first asks the media for the localised frame (`ENGLISH_ART`: `avion_m
 to the requested name and logs `no '<eng>' art; drawing '<name>' instead`. Only the two frames carry
 text; the needles, gauges and lamps have no localised variant and are never re-named.
 
-`Media/Tex/Midground6.res` declares the `large` frame twice, `avion_large` and the pre-1.5.0 alias
-`example2_panel`, both pointing at the same rect, so an older config keeps drawing and the new name
-is the one to localise. Nothing is re-read per frame - the cache holds the resolved handle - so a
-language change applies on the next launch.
+`Media/Tex/Midground6.res` declares `avion_large` and `avion_large_eng` over the same texture (rect
+`0,0` and `0,339`, one shared hotspot), so the English frame ships with the mod and the Russian one is
+the fallback name. Nothing is re-read per frame - the cache holds the resolved handle - so a language
+change applies on the next launch.
