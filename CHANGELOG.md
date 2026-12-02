@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.7.1 - 2026-12-02
+
+**Art only.** `Midground6.png` was re-exported (the user's further edits to the two frames; the `.res`
+and both rects/hotspots are unchanged), so the DLL differs only in its version string.
+
+* `Midground6.png` 1 411 842 B, `E0A7CC14D7F3DAD5D037D75D7BEE058780FAD60B94E3B498DF9AAF413728CEE7`
+  (1.7.0 was 1 410 505 B, `8BB06321…3CAE336`). `Midground6.res` unchanged
+  (`B5CB9679…0E57880`).
+* DLL `361419F543962C351A3FC63A72B375B283C7C096D2EE4496C9C8E4575A351E0E` (550 912 B), 57 tests,
+  config unchanged (`0DA9DE34…418BA94D`).
+
 ## 1.7.0 - 2026-12-01
 
 **The English frame ships.** `Midground6` now carries both `large` frames - the Russian `avion_large`

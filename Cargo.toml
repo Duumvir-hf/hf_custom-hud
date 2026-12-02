@@ -1,6 +1,6 @@
 [package]
 name = "hf-dynamic-hud"
-version = "1.7.0"
+version = "1.7.1"
 edition = "2021"
 description = "HighFleet Steam 1.163: restores the pre-release cockpit dashboards (the avion_main panel, and the earlier example2 layout) around the battle ship panel."
 
