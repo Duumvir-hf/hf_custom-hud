@@ -6,7 +6,7 @@ video. Every frame, window, dial, needle and lamp is a config value, so a custom
 rebuild. One dashboard is drawn at a time, chosen in the config; `vanilla` leaves the battle HUD
 untouched.
 
-Version **1.8.0** - MIT - [changelog](CHANGELOG.md) - [design notes and engine reference](docs/DESIGN.md)
+Version **1.9.0** - MIT - [changelog](CHANGELOG.md) - [design notes and engine reference](docs/DESIGN.md)
 — [github.com/Duumvir-hf/hf_custom-hud](https://github.com/Duumvir-hf/hf_custom-hud)
 
 The mod's own files keep their original names (`hf_dynamic_hud.dll`,
@@ -122,6 +122,7 @@ image there is resampled to 4096² and comes back as a magnified crop of itself.
 | `xray_bloom` | `false` | `small` and `large`: `true` adds the pre-release-style bloom halo around the x-ray ship panels (a blurred additive halo under the crisp panel, so the schematic keeps its colours); `false` is the stock unbloomed look |
 | `xray_bloom_strength` | `1.0` | how bright the bloom halo is, as a multiple of the panel image's own brightness: `1.0` adds a blurred copy of equal energy |
 | `xray_bloom_radius` | `6.0` | how soft the bloom halo is, in panel pixels (the 350 × 300 schematic space); it scales with the panel where the panel is drawn enlarged |
+| `xray_palette` | `"vanilla"` | the part colours of the x-ray panels: `"vanilla"` is the game's own four-colour look (armour white, fuel blue, ammo yellow, everything else dark grey); `"prerelease"` paints the pre-release subsystem colours (guns orange, engines green, crew/generator modules pink, hull a lighter neutral grey). Applies to the game's own panel draws, so it also reaches `vanilla` |
 | `xray_skip` | `"none"` | **all dashboards, `vanilla` included**: which of the ship panel's three in-panel composite draws stay switched off — `"none"` (default, the game's own rendering), `"pre"`, `"mid"`, `"post"`, `"both"` (pre + post) or `"all"`. `"both"` leaves the panels drawing their raw part textures plus the red damage overlay instead of the x-ray look; `"mid"`/`"all"` also break the panel text layout, so they are diagnostics, not settings. See `docs/xray-raw-textures.md` |
 | `verbose_logging` | `false` | one line per battle with the values and the frame position, plus the live blend state once |
 | `probe_draws` | `false` | diagnostics: logs the big sprite draws and the draws right after a ship panel starts rendering (it hooks two renderer functions, so leave it off for normal play) |

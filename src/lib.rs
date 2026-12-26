@@ -227,10 +227,45 @@ unsafe fn install(config: &config::Config) -> Result<(), String> {
         }
     }
 
+    // The pre-release part palette: replaces `DrawBattleShipPanel`'s colour-selection block with
+    // the subsystem colours. Not dashboard-specific (the panel render is the game's), so it works
+    // for every dashboard, `vanilla` included.
+    if config.xray_palette.is_prerelease() {
+        wait_for(hud::PALETTE_SITE, &hud::PALETTE_BLOCK)?;
+        // SAFETY: the 147 block bytes were verified above.
+        match unsafe {
+            session.detour_trampoline(
+                hud::PALETTE_SITE,
+                hud::PALETTE_BLOCK.len(),
+                hud::palette_trampoline(),
+            )
+        } {
+            Ok(_) => log::info!(
+                "hf_dynamic_hud: x-ray palette 'prerelease' installed at {:#x} (subsystem colours \
+                 for the ship-panel part loop)",
+                hud::PALETTE_SITE
+            ),
+            Err(error) => return Err(format!("x-ray palette hook not prepared: {error}")),
+        }
+        // The layer brightness lift: pick max R,G,B instead of min, so the grey hull keeps its
+        // upper-layer brightening while saturated subsystem colours are not washed to pale yellow.
+        wait_for(hud::PALETTE_LIFT_SITE, &hud::PALETTE_LIFT_BLOCK)?;
+        // SAFETY: the 33 block bytes were verified above.
+        match unsafe { session.overwrite(hud::PALETTE_LIFT_SITE, &hud::PALETTE_LIFT_PATCH) } {
+            Ok(_) => log::info!(
+                "hf_dynamic_hud: x-ray palette 'prerelease': brightness lift now keyed on the \
+                 max channel at {:#x} (hull stays lifted, colours stay saturated)",
+                hud::PALETTE_LIFT_SITE
+            ),
+            Err(error) => return Err(format!("x-ray lift patch not prepared: {error}")),
+        }
+    }
+
     // The probes are a diagnostic for `verbose_logging`; a quiet run of the same configuration has
     // nothing to install at all.
     if config.xray_skip == config::XraySkip::None
         && config.dashboard == config::Dashboard::Vanilla
+        && !config.xray_palette.is_prerelease()
         && !config.verbose_logging
     {
         log::info!("hf_dynamic_hud: nothing to install for this configuration");
@@ -354,8 +389,8 @@ unsafe extern "C" fn init() -> bool {
             "hf_dynamic_hud: ignoring unknown config key '{key}' - valid keys: enabled, \
              dashboard, engine_temp_max, overheat_lamp_temp, afterburner_multiplier, frame_offset_x, \
              frame_offset_y, needle_smoothing_seconds, xray_background, xray_skip, xray_clear, \
-             xray_text, xray_bloom, xray_bloom_strength, xray_bloom_radius, verbose_logging, \
-             probe_draws, small, large"
+             xray_text, xray_bloom, xray_bloom_strength, xray_bloom_radius, xray_palette, \
+             verbose_logging, probe_draws, small, large"
         );
     }
     if !config.enabled {
@@ -378,7 +413,7 @@ unsafe extern "C" fn init() -> bool {
         );
     }
     if config.dashboard == config::Dashboard::Vanilla {
-        if config.xray_skip == config::XraySkip::None {
+        if config.xray_skip == config::XraySkip::None && !config.xray_palette.is_prerelease() {
             log::info!(
                 "hf_dynamic_hud: dashboard 'vanilla' - nothing drawn, no hook installed, the battle \
                  HUD stays stock"
@@ -386,9 +421,10 @@ unsafe extern "C" fn init() -> bool {
             return true;
         }
         log::info!(
-            "hf_dynamic_hud: dashboard 'vanilla' with composite skip '{}' - only the ship-panel \
-             draws are patched",
-            config.xray_skip.name()
+            "hf_dynamic_hud: dashboard 'vanilla' with composite skip '{}' and palette '{}' - only \
+             the ship-panel draws are patched",
+            config.xray_skip.name(),
+            config.xray_palette.name()
         );
     }
     if INSTALLED.load(Ordering::Relaxed) {
@@ -397,7 +433,7 @@ unsafe extern "C" fn init() -> bool {
     log::info!(
         "hf_dynamic_hud: dashboard '{}', engine temp full scale {:.0}, afterburner x{:.2}, frame \
          offset ({:.0}, {:.0}), x-ray panel backdrop {}, composite skip {}, panel clear {}, panel \
-         text {}, x-ray bloom {}, verbose={}",
+         text {}, x-ray bloom {}, x-ray palette {}, verbose={}",
         config.dashboard.name(),
         config.engine_temp_max,
         config.afterburner_multiplier,
@@ -408,6 +444,7 @@ unsafe extern "C" fn init() -> bool {
         config.xray_clear.name(),
         if config.xray_text { "on" } else { "off" },
         if config.xray_bloom { "on" } else { "off" },
+        config.xray_palette.name(),
         config.verbose_logging
     );
     if config.probe_draws {

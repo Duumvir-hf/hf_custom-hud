@@ -403,6 +403,148 @@ pub(crate) const PANEL_TEXT_SITES: [(usize, [u8; 5]); 14] = [
 #[cfg(test)]
 const TEXT_DRAW: usize = 0x1_4016_f290;
 
+/// The part-colour block of `DrawBattleShipPanel`'s part loop (`0x1402fe39c` .. `0x1402fe42f`).
+///
+/// The loop calls `GetPartFlagsWord` (`0x1400457d0`, which returns `Stats + 0xb0`, the `m_category`
+/// word) and tests only the low byte: bit 1 (armour) writes white, bit 0 (fuel) writes the light
+/// blue `(105, 172, 240)`, bit 4 (ammo) writes yellow, and anything else keeps the dark warm grey
+/// `(51, 50, 45)`. Coloured parts also get `body + 0x944 = 0`, the grey default `body + 0x98c = 1.0`
+/// (both restored at the end of the iteration). The palette hook replaces this whole block with
+/// [`panel_palette`] and resumes at [`PALETTE_RESUME`] with the colour array already filled.
+pub(crate) const PALETTE_SITE: usize = 0x1_402f_e39c;
+pub(crate) const PALETTE_RESUME: usize = 0x1_402f_e42f;
+/// The 147 bytes of the original selection block (layer 1.163), checked before the detour is
+/// prepared: the three `m_category` branches with their exact float immediates.
+pub(crate) const PALETTE_BLOCK: [u8; 147] = [
+    0xa8, 0x02, 0x74, 0x2c, 0xc7, 0x44, 0x24, 0x44, 0x00, 0x00, 0x80, 0x3f, 0xc7, 0x44, 0x24, 0x38,
+    0x00, 0x00, 0x80, 0x3f, 0xc7, 0x44, 0x24, 0x3c, 0x00, 0x00, 0x80, 0x3f, 0xc7, 0x44, 0x24, 0x40,
+    0x00, 0x00, 0x80, 0x3f, 0xc7, 0x83, 0x44, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xeb, 0x63,
+    0xa8, 0x01, 0x74, 0x2c, 0xc7, 0x44, 0x24, 0x44, 0x00, 0x00, 0x80, 0x3f, 0xc7, 0x44, 0x24, 0x38,
+    0xd3, 0xd2, 0xd2, 0x3e, 0xc7, 0x44, 0x24, 0x3c, 0xad, 0xac, 0x2c, 0x3f, 0xc7, 0x44, 0x24, 0x40,
+    0xf1, 0xf0, 0x70, 0x3f, 0xc7, 0x83, 0x44, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xeb, 0x33,
+    0xa8, 0x10, 0x74, 0x25, 0xc7, 0x44, 0x24, 0x44, 0x00, 0x00, 0x80, 0x3f, 0xc7, 0x44, 0x24, 0x38,
+    0x00, 0x00, 0x80, 0x3f, 0x48, 0xc7, 0x44, 0x24, 0x3c, 0x00, 0x00, 0x80, 0x3f, 0xc7, 0x83, 0x44,
+    0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xeb, 0x0a, 0xc7, 0x83, 0x8c, 0x09, 0x00, 0x00, 0x00,
+    0x00, 0x80, 0x3f,
+];
+
+/// `m_category` bits (`Stats + 0xb0`, see `hf_notes/docs/structures.md`). The panel loop's byte
+/// test only reaches bits 0..7; the engine bit is bit 8, which is why the original palette has no
+/// engine colour at all.
+pub(crate) const CAT_FUEL: u32 = 1 << 0;
+pub(crate) const CAT_ARMOR: u32 = 1 << 1;
+pub(crate) const CAT_AMMO: u32 = 1 << 4;
+pub(crate) const CAT_GUN: u32 = 1 << 5;
+pub(crate) const CAT_CREW: u32 = 1 << 11;
+pub(crate) const CAT_ENGINE: u32 = 1 << 8;
+
+/// The pre-release part palette's colours as RGB floats (the units `Hud_DrawChildMarker`'s colour
+/// array and `Sprite_PrepareRenderQuad` use). Measured from the user's pre-release overview
+/// screenshots (2026-12-26): white `(248,248,248)`, pink `(248,152,248)`, green `(176,248,124)`,
+/// blue `(130,192,244)`, amber/yellow `(240,184,8)` to `(240,208,64)`.
+const PRERELEASE_WHITE: [f32; 3] = [0.97, 0.97, 0.97];
+/// Fuel: pre-release sky blue `(128, 189, 245)`.
+const PRERELEASE_BLUE: [f32; 3] = [0.50, 0.74, 0.96];
+/// Ammo: warm yellow `(250, 230, 51)`.
+const PRERELEASE_YELLOW: [f32; 3] = [0.98, 0.90, 0.20];
+/// Guns: the amber/orange bars of the pre-release overview `(242, 184, 10)`.
+const PRERELEASE_ORANGE: [f32; 3] = [0.95, 0.72, 0.04];
+/// Engines: the bright lime blobs of the pre-release overview `(173, 247, 120)`.
+const PRERELEASE_GREEN: [f32; 3] = [0.68, 0.97, 0.47];
+/// Crew quarters and generators: the pink/magenta square of the pre-release overview
+/// `(247, 153, 247)`.
+const PRERELEASE_PINK: [f32; 3] = [0.97, 0.60, 0.97];
+/// Hull, structural blocks and everything else: a neutral grey that the layer brightness lift still
+/// brightens to the pre-release `(140..186)` cool greys (see the lift patch below).
+const PRERELEASE_HULL: [f32; 3] = [0.31, 0.32, 0.33];
+
+/// The pre-release base colour for one part's `m_category` word: `(rgb, coloured)`. `coloured`
+/// mirrors the game's own rule (coloured parts get `body + 0x944 = 0`, the grey default gets
+/// `body + 0x98c = 1.0`). The original three tests keep their precedence (armour, fuel, ammo), and
+/// the extra categories follow; bits outside the six additions keep the neutral hull grey.
+pub(crate) fn pre_release_part_colour(category: u32) -> ([f32; 3], bool) {
+    let rgb = if category & CAT_ARMOR != 0 {
+        PRERELEASE_WHITE
+    } else if category & CAT_FUEL != 0 {
+        PRERELEASE_BLUE
+    } else if category & CAT_AMMO != 0 {
+        PRERELEASE_YELLOW
+    } else if category & CAT_GUN != 0 {
+        PRERELEASE_ORANGE
+    } else if category & CAT_ENGINE != 0 {
+        PRERELEASE_GREEN
+    } else if category & CAT_CREW != 0 {
+        PRERELEASE_PINK
+    } else {
+        return (PRERELEASE_HULL, false);
+    };
+    (rgb, true)
+}
+
+/// The brightness lift's channel selection in `DrawBattleShipPanel` (`0x1402fe55f .. 0x1402fe580`):
+/// the game takes the **minimum** of R,G,B (XMM4, XMM5, XMM6) into XMM2, then adds
+/// `min(2 * layer/40, (1 - min) / 1.5)` grey to all three channels. That lift is what makes the
+/// vanilla hull greys lighter on upper layers, but on a saturated colour it raises the low channel
+/// most: our green engine `(0.68,0.97,0.47)` plus 0.4 grey became the pale yellow blob of probe 1/2
+/// (measured `(240,255,189)`). Replacing that selection with `max` makes the lift vanish for any
+/// colour that already has a 1.0 channel (all subsystem colours) while keeping it for the grey hull
+/// (where min == max), which is exactly what the pre-release overview shows: saturated subsystem
+/// colours and lifted grey hull shades.
+pub(crate) const PALETTE_LIFT_SITE: usize = 0x1_402f_e55f;
+pub(crate) const PALETTE_LIFT_BLOCK: [u8; 33] = [
+    0x0f, 0x2f, 0xec, 0x72, 0x0a, 0x0f, 0x2f, 0xf5, 0x72, 0x05, 0x0f, 0x28, 0xd5, 0xeb, 0x12, 0x0f,
+    0x2f, 0xe5, 0x72, 0x0a, 0x0f, 0x2f, 0xf4, 0x72, 0x05, 0x0f, 0x28, 0xd4, 0xeb, 0x03, 0x0f, 0x28,
+    0xd6,
+];
+/// `MOVAPS XMM2,XMM4; MAXSS XMM2,XMM5; MAXSS XMM2,XMM6` + NOPs to the end of the block.
+pub(crate) const PALETTE_LIFT_PATCH: [u8; 33] = [
+    0x0f, 0x28, 0xd4, 0xf3, 0x0f, 0x5f, 0xd5, 0xf3, 0x0f, 0x5f, 0xd6, 0x90, 0x90, 0x90, 0x90, 0x90,
+    0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+    0x90,
+];
+
+/// The panel's part-colour callback: `(category = EAX, body = RBX, colour = caller's [RSP+0x38])`.
+unsafe extern "C" fn panel_palette(category: u32, body: usize, colour: *mut f32) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let (rgb, coloured) = pre_release_part_colour(category);
+        // SAFETY: the caller's stack frame holds the 4-float colour array at this address.
+        unsafe {
+            for (index, channel) in rgb.iter().enumerate() {
+                colour.add(index).write(*channel);
+            }
+            colour.add(3).write(1.0);
+            if body >= 0x1_0000 {
+                if coloured {
+                    (body as *mut f32).byte_add(0x944).write(0.0);
+                } else {
+                    (body as *mut f32).byte_add(0x98c).write(1.0);
+                }
+            }
+        }
+    }));
+}
+
+/// `MOV ECX,EAX; MOV RDX,RBX; LEA R8,[RSP+0xF8]` - forward the category word, the body and a
+/// pointer to the caller's colour array (the bridge has pushed 7 registers and 0x88 bytes, so the
+/// original `RSP + 0x38` is the bridge's `RSP + 0xF8`).
+const MOV_PALETTE_ARGS: [u8; 13] = [
+    0x89, 0xc1, 0x48, 0x8b, 0xd3, 0x4c, 0x8d, 0x84, 0x24, 0xf8, 0x00, 0x00, 0x00,
+];
+
+/// The trampoline that replaces the colour-selection block at [`PALETTE_SITE`]: it always writes a
+/// colour for the part, then jumps straight to the damage/burning code at [`PALETTE_RESUME`].
+pub(crate) fn palette_trampoline() -> Trampoline {
+    let mut trampoline = Trampoline::new();
+    trampoline.preserved_call(
+        panel_palette as *const (),
+        &MOV_PALETTE_ARGS,
+        &[],
+        patchy::ReturnType::None,
+    );
+    trampoline.relative_jump(PALETTE_RESUME);
+    trampoline
+}
+
 /// **Diagnostic only** (`probe_draws`): names the draw that paints the panels' backdrop.
 ///
 /// `Gfx_QuadSetGeometry` (`0x1401720e0`) is the single place a sprite draw's geometry is built -
@@ -2023,6 +2165,78 @@ mod tests {
                 "{site:#x} appears twice"
             );
         }
+    }
+
+    #[test]
+    fn the_prerelease_palette_covers_the_subsystems() {
+        // The game's own three keep their colours and precedence.
+        assert_eq!(pre_release_part_colour(CAT_ARMOR), (PRERELEASE_WHITE, true));
+        assert_eq!(pre_release_part_colour(CAT_FUEL), (PRERELEASE_BLUE, true));
+        assert_eq!(pre_release_part_colour(CAT_AMMO), (PRERELEASE_YELLOW, true));
+        // The pre-release additions: guns orange, engines green, crew/generator pink.
+        assert_eq!(pre_release_part_colour(CAT_GUN), (PRERELEASE_ORANGE, true));
+        assert_eq!(
+            pre_release_part_colour(CAT_ENGINE),
+            (PRERELEASE_GREEN, true)
+        );
+        assert_eq!(pre_release_part_colour(CAT_CREW), (PRERELEASE_PINK, true));
+        // Hull (bit 7), blocks (bit 6), FSS (bit 2) and unhandled categories keep the hull grey.
+        for category in [1 << 7, 1 << 6, 1 << 2, 1 << 16, 0] {
+            assert_eq!(
+                pre_release_part_colour(category),
+                (PRERELEASE_HULL, false),
+                "{category:#x}"
+            );
+        }
+        // A combined word follows the same precedence as the game's block.
+        assert_eq!(
+            pre_release_part_colour(CAT_FUEL | CAT_ARMOR),
+            (PRERELEASE_WHITE, true)
+        );
+        // The engine bit is above the low byte the original `TEST AL` chain could see.
+        assert_eq!(CAT_ENGINE, 0x100);
+        assert_eq!(CAT_ENGINE & 0xff, 0);
+    }
+
+    #[test]
+    fn the_lift_patch_picks_the_max_channel_instead_of_the_min() {
+        // The 33-byte block ends exactly at the lift arithmetic (0x1402fe580).
+        assert_eq!(PALETTE_LIFT_SITE, 0x1402fe55f);
+        assert_eq!(PALETTE_LIFT_SITE + PALETTE_LIFT_BLOCK.len(), 0x1402fe580);
+        // The original starts with COMISS XMM5,XMM4; JC (a branch chain), not SSE max.
+        assert_eq!(&PALETTE_LIFT_BLOCK[..5], &[0x0f, 0x2f, 0xec, 0x72, 0x0a]);
+        // The replacement is MOVAPS XMM2,XMM4; MAXSS XMM2,XMM5; MAXSS XMM2,XMM6; NOP padding.
+        assert_eq!(
+            &PALETTE_LIFT_PATCH[..11],
+            &[0x0f, 0x28, 0xd4, 0xf3, 0x0f, 0x5f, 0xd5, 0xf3, 0x0f, 0x5f, 0xd6]
+        );
+        assert!(PALETTE_LIFT_PATCH[11..].iter().all(|byte| *byte == 0x90));
+    }
+
+    #[test]
+    fn the_palette_trampoline_forwards_the_part_and_resumes_after_the_block() {
+        const BASE: usize = 0x1_4004_0000;
+        let code = palette_trampoline().build(BASE).expect("builds");
+        assert_eq!(PALETTE_SITE, 0x1402fe39c);
+        assert_eq!(PALETTE_RESUME, PALETTE_SITE + PALETTE_BLOCK.len());
+        assert_eq!(PALETTE_BLOCK.len(), 147);
+        // The block's opening is the `TEST AL,2` armour branch, so a wrong build is caught.
+        assert_eq!(&PALETTE_BLOCK[..4], &[0xa8, 0x02, 0x74, 0x2c]);
+        let callback = (panel_palette as *const () as usize as u64).to_le_bytes();
+        let call_at = code
+            .windows(8)
+            .position(|window| window == callback)
+            .expect("the palette callback is called");
+        let setup_at = code
+            .windows(MOV_PALETTE_ARGS.len())
+            .position(|window| window == MOV_PALETTE_ARGS)
+            .expect("the arguments are forwarded");
+        assert!(setup_at < call_at);
+        let jump_at = code.len() - 5;
+        assert_eq!(code[jump_at], 0xe9);
+        let displacement = i32::from_le_bytes(code[jump_at + 1..].try_into().unwrap());
+        let next = (BASE + jump_at + 5) as isize;
+        assert_eq!(next + displacement as isize, PALETTE_RESUME as isize);
     }
 
     #[test]

@@ -652,3 +652,38 @@ The mod's bloom is a **blurred additive copy** of each panel sprite, i.e. the sa
 * `xray_bloom` defaults to `false` (the stock unbloomed panels); `vanilla` installs no hook and
   draws nothing, as always. The keys are `xray_bloom`, `xray_bloom_strength` (1.0) and
   `xray_bloom_radius` (6.0).
+
+## 13. The pre-release part palette (`xray_palette`)
+
+`DrawBattleShipPanel`'s part loop calls `GetPartFlagsWord` (`0x1400457d0` -> `Stats + 0xb0`,
+`m_category`) and its colour-selection block at `0x1402fe39c..0x1402fe42f` tests only the low byte
+(147 bytes, three `TEST AL` branches): bit 1 (armour) sets white, bit 0 (fuel) sets
+`(105, 172, 240)`, bit 4 (ammo) sets yellow, everything else keeps `(51, 50, 45)`. The engine bit
+is bit 8 (`0x100`), which `TEST AL` cannot see, so the stock palette has no engine colour; 1.163
+also has no colour for guns (`0x20`), crew/generator (`0x800`) or a brighter hull. The pre-release
+overviews show those subsystem colours.
+
+`xray_palette: "prerelease"` detours the whole 147-byte block to `hud::panel_palette`: the
+trampoline forwards `category = EAX`, `body = RBX` and a pointer to the caller's colour array
+(`[RSP+0x38]`, which is `[RSP+0xF8]` inside patchy's preserved call: 7 pushes + 0x88), the
+callback writes the RGB floats and `A = 1.0`, then the trampoline jumps straight to the
+damage/burning code at `0x1402fe42f`. As the original branches do, coloured parts get
+`body + 0x944 = 0` and grey ones `body + 0x98c = 1.0`. Precedence keeps the original tests first
+(armour, fuel, ammo), then gun orange `(1.0, 0.60, 0.08)`, engine green `(0.55, 1.0, 0.35)`, crew
+pink `(1.0, 0.5, 1.0)`; everything else (hull, blocks, FSS, sensors, ...) gets the lighter cooler
+grey `(0.34, 0.35, 0.39)`. Damage and burning are applied by the code after `0x1402fe42f` as
+before. Default is `"vanilla"` (no hook); the palette is a property of the panel render, so it
+also applies to the `vanilla` dashboard when switched on.
+
+**The brightness lift.** After the colour block, the same loop adds
+`min(2 * layer / 40, (1 - min(R,G,B)) / 1.5)` grey to R, G and B (clamped at 1). That is why the
+vanilla grey hull gets lighter on upper layers - and why probes 1 and 2 saw the saturated engines,
+guns and ammo as pale yellow `(240,255,189)`: adding +0.4 to a green `(0.68,0.97,0.47)` lifts red
+and blue to 1.0. `"prerelease"` therefore also overwrites the 33-byte min-channel selection at
+`0x1402fe55f..0x1402fe580` (`COMISS`/`JC` chain) with `MOVAPS XMM2,XMM4; MAXSS XMM2,XMM5;
+MAXSS XMM2,XMM6` + NOPs: the cap becomes `(1 - max(R,G,B)) / 1.5`, which is zero for every colour
+that has a 1.0 channel (all subsystem colours) and unchanged for neutral grey (min == max). The
+pre-release palette colours themselves were measured from the user's pre-release screenshots:
+white `(0.97,0.97,0.97)`, fuel blue `(0.50,0.74,0.96)`, ammo yellow `(0.98,0.90,0.20)`, guns amber
+`(0.95,0.72,0.04)`, engines green `(0.68,0.97,0.47)`, crew/generator pink `(0.97,0.60,0.97)`, hull
+grey base `(0.31,0.32,0.33)` (lift gives ~`(140..186)` cool greys).

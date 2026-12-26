@@ -120,6 +120,36 @@ impl PanelClear {
     }
 }
 
+/// Which palette `DrawBattleShipPanel` paints the part silhouettes with.
+///
+/// 1.163's own palette only colours three `m_category` bits (armour white, fuel blue, ammo yellow)
+/// and paints every other part dark grey. The pre-release overview coloured more subsystems (bright
+/// green engines, orange guns, pink crew/generator modules) on a lighter grey hull; `prerelease`
+/// rebuilds that palette in the same per-part colour block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum PanelPalette {
+    /// The game's own x-ray palette - the default.
+    #[default]
+    Vanilla,
+    /// The pre-release subsystem palette: armour white, fuel blue, ammo yellow, guns orange, engines
+    /// green, crew/generator modules pink, hull and other parts a lighter neutral grey.
+    Prerelease,
+}
+
+impl PanelPalette {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            PanelPalette::Vanilla => "vanilla",
+            PanelPalette::Prerelease => "prerelease",
+        }
+    }
+
+    pub(crate) fn is_prerelease(self) -> bool {
+        self == PanelPalette::Prerelease
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Config {
@@ -171,6 +201,10 @@ pub(crate) struct Config {
     /// deviation of the wide blur. It scales with the panel where the panel is drawn enlarged, so
     /// the halo keeps the same proportion to the schematic in both dashboards.
     pub xray_bloom_radius: f32,
+    /// The part palette of the x-ray panels: `"vanilla"` (default, the game's own four colours) or
+    /// `"prerelease"` (the pre-release subsystem palette). Applies to the game's own panel draws, so
+    /// it reaches `vanilla` too.
+    pub xray_palette: PanelPalette,
     /// One line per battle with the raw values and the frame position.
     pub verbose_logging: bool,
     /// Installs the draw probes: every sprite whose artwork is at least 100 px on a side, plus the
@@ -204,6 +238,7 @@ impl Default for Config {
             xray_bloom: false,
             xray_bloom_strength: 1.0,
             xray_bloom_radius: 6.0,
+            xray_palette: PanelPalette::default(),
             verbose_logging: false,
             probe_draws: false,
             small: SmallLayout::default(),
@@ -430,6 +465,21 @@ mod tests {
         assert_eq!(off.xray_bloom_strength, 1.0, "the defaults stay");
         assert_eq!(off.xray_bloom_radius, 6.0);
         assert!(serde_json::from_str::<Config>(r#"{ "xray_bloom": "yes" }"#).is_err());
+    }
+
+    #[test]
+    fn the_xray_palette_switch_reads_its_two_names() {
+        assert_eq!(PanelPalette::default(), PanelPalette::Vanilla);
+        assert!(!PanelPalette::Vanilla.is_prerelease());
+        assert!(PanelPalette::Prerelease.is_prerelease());
+        let parsed: Config =
+            serde_json::from_str(r#"{ "xray_palette": "prerelease" }"#).expect("parses");
+        assert_eq!(parsed.xray_palette, PanelPalette::Prerelease);
+        let plain: Config =
+            serde_json::from_str(r#"{ "xray_palette": "vanilla" }"#).expect("parses");
+        assert_eq!(plain.xray_palette, PanelPalette::Vanilla);
+        assert!(serde_json::from_str::<Config>(r#"{ "xray_palette": "rainbow" }"#).is_err());
+        assert_eq!(PanelPalette::Prerelease.name(), "prerelease");
     }
 
     #[test]

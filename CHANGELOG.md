@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.9.0 - 2026-12-26 - pre-release part palette
+
+New `xray_palette` option (`"vanilla"` by default): `"prerelease"` recreates the pre-release
+overview's subsystem colours in the 1.163 ship panels.
+
+* `xray_palette: "prerelease"` detours the part-colour block of `DrawBattleShipPanel` and paints:
+  armour white, fuel sky blue, ammo warm yellow, guns amber/orange, engines green, crew quarters
+  and generators pink, and the hull and other parts a lighter neutral grey - colours measured from
+  the pre-release overview. `"vanilla"` leaves the game's own palette untouched (no hook).
+* It also replaces the panel's layer brightness-lift channel pick (`min` to `max`), so the grey
+  hull keeps its upper-layer brightening while saturated subsystem colours are not washed to pale
+  yellow. The engine category (bit 8) has no colour in the stock 1.163 palette at all.
+
+65 tests. DLL `51A2108CFEE421FCCD0994819186AE05919769B21113CF6867E5BC4A4E8F3398` (563 712 B),
+shipped config `B710DACDD075376490B2F7D5B5F250E79D30B3656DE3EA16AAB1825DCC691545` (adds
+`xray_palette: "vanilla"`).
+
 ## 1.8.0 - 2026-12-26 - x-ray bloom
 
 The pre-release ship overviews had bloom; the 1.163 x-ray panels do not, because the game's battle
