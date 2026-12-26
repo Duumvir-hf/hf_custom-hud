@@ -11,6 +11,9 @@
   "xray_skip": "none",
   "xray_clear": "transparent",
   "xray_text": true,
+  "xray_bloom": false,
+  "xray_bloom_strength": 1.0,
+  "xray_bloom_radius": 6.0,
   "verbose_logging": false,
   "probe_draws": false,
   "small": {

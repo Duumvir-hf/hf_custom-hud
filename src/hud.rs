@@ -637,7 +637,7 @@ pub(crate) unsafe fn rd<T: Copy>(address: usize) -> T {
     (address as *const T).read_unaligned()
 }
 
-pub(crate) fn trampoline(dashboard: config::Dashboard) -> Trampoline {
+pub(crate) fn trampoline(dashboard: config::Dashboard, xray_bloom: bool) -> Trampoline {
     let mut trampoline = Trampoline::new();
     // The preserved call keeps RCX (the panel sprite) and XMM1/XMM2 (its position) intact, while
     // the argument setup hands the callback the panel's top-left (two floats) and its sprite.
@@ -648,8 +648,11 @@ pub(crate) fn trampoline(dashboard: config::Dashboard) -> Trampoline {
         patchy::ReturnType::None,
     );
     // The small frame wraps the stock panel in place, so its blit must still happen; the large one
-    // draws both panels itself, and `vanilla` is never hooked.
-    if dashboard != config::Dashboard::Large {
+    // draws both panels itself, and `vanilla` is never hooked. With `xray_bloom` the small dashboard
+    // also composites the panel itself (over the bloom halo), so its stock blit is skipped too.
+    let owns_panel = dashboard == config::Dashboard::Large
+        || (dashboard == config::Dashboard::Small && xray_bloom);
+    if !owns_panel {
         trampoline.absolute_call(PANEL_BLIT as *const ());
     }
     // After the panel quad, so the dashboard sits over the screen and under later HUD passes.
@@ -749,7 +752,7 @@ pub(crate) unsafe extern "C" fn draw_overlay() {
         let panel_sprite = PANEL_SPRITE.load(Ordering::Relaxed);
         match config::get().dashboard {
             config::Dashboard::Vanilla => {}
-            config::Dashboard::Small => avion::draw(panel_x, panel_y),
+            config::Dashboard::Small => avion::draw(panel_x, panel_y, panel_sprite),
             config::Dashboard::Large => {
                 example2::draw(panel_x, panel_y, panel_sprite, live_target_sprite())
             }
@@ -1037,6 +1040,101 @@ pub(crate) unsafe fn render_scaled_colored_blend(
     let render_ex: RenderExFn = unsafe { std::mem::transmute(RENDER_EX) };
     // scaleY 0 means "same as scaleX".
     unsafe { render_ex(sprite, x, y, rotation, scale, 0.0) };
+}
+
+/// The weights of one axis of the 5 x 5 binomial blur the bloom halo is made of: a Gaussian-like
+/// kernel with variance one sample spacing (so the spacing is the blur's standard deviation).
+const BLOOM_AXIS_WEIGHTS: [f32; 5] = [1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0];
+
+/// The two blur scales of the bloom halo, as `(share, standard deviation)` pairs: `share` is the
+/// fraction of `xray_bloom_strength` that goes to that scale, and the deviation is a multiple of
+/// `xray_bloom_radius`. A tight core under a wide halo reads as a glow rather than a flat smear.
+const BLOOM_SCALES: [(f32, f32); 2] = [(0.45, 0.5), (0.55, 1.0)];
+
+/// The bloom halo's taps for one panel, in panel pixels (the 350 x 300 schematic space): `(dx, dy,
+/// additive weight)` for a panel image of unit brightness.
+///
+/// This is a blurred copy of the panel image: a 5 x 5 binomial blur at two scales, each tap added
+/// with its share of `strength`. The weights of each scale sum to its share, so all the weights
+/// together sum to `strength` - `1.0` adds a blurred copy of equal energy, exactly what the game's
+/// own bloom chain does to the world (its `ps_final` sums the frame and four blurred downscales of
+/// it). Empty for a strength or radius that is not above zero, which is the off switch.
+pub(crate) fn bloom_kernel(strength: f32, radius: f32) -> Vec<(f32, f32, f32)> {
+    if !strength.is_finite() || !radius.is_finite() || !(strength > 0.0) || !(radius > 0.0) {
+        return Vec::new();
+    }
+    let mut taps = Vec::with_capacity(BLOOM_AXIS_WEIGHTS.len() * BLOOM_AXIS_WEIGHTS.len() * 2);
+    for (share, deviation) in BLOOM_SCALES {
+        let spacing = radius * deviation;
+        for (row, weight_y) in BLOOM_AXIS_WEIGHTS.iter().enumerate() {
+            for (column, weight_x) in BLOOM_AXIS_WEIGHTS.iter().enumerate() {
+                let weight = share * strength * weight_x * weight_y;
+                let dx = (column as f32 - 2.0) * spacing;
+                let dy = (row as f32 - 2.0) * spacing;
+                taps.push((dx, dy, weight));
+            }
+        }
+    }
+    taps
+}
+
+/// The opaque ARGB colour that scales a white sprite by `fraction` (`None` when it rounds to zero),
+/// for the bloom taps: `ps_modulate` multiplies the texture by this colour, and the additive blend
+/// then adds `texture * fraction * alpha`.
+pub(crate) fn grey_colour(fraction: f32) -> Option<u32> {
+    if !fraction.is_finite() || !(fraction > 0.0) {
+        return None;
+    }
+    let level = (fraction.clamp(0.0, 1.0) * 255.0).round() as u32;
+    if level == 0 {
+        return None;
+    }
+    Some(0xff00_0000 | (level << 16) | (level << 8) | level)
+}
+
+/// Draws the pre-release-style bloom halo of one ship-panel sprite, additively over whatever is
+/// already on the target. `x`/`y` are the position of the sprite's hotspot - the same position the
+/// crisp panel is drawn at - and `scale` is the panel's draw scale, so the blur radius stays in
+/// panel pixels at any window size.
+///
+/// Must run in an additive `DefaultShader` pass, never mixed with opaque draws: the blend state at
+/// the flush decides the whole batch (see `BLEND_OPAQUE`).
+///
+/// # Safety
+///
+/// Game thread, between `DefaultShader::begin` and `finish`, `sprite` a live panel sprite.
+pub(crate) unsafe fn bloom_panel(
+    sprite: usize,
+    x: f32,
+    y: f32,
+    scale: f32,
+    strength: f32,
+    radius: f32,
+) {
+    if sprite < 0x1_0000 || !scale.is_finite() || !(scale > 0.0) {
+        return;
+    }
+    for (dx, dy, mut weight) in bloom_kernel(strength, radius) {
+        // A tap brighter than white is drawn as several additive copies instead of being clamped,
+        // so any strength in the config means the same thing.
+        while weight > 0.0 {
+            let piece = weight.min(1.0);
+            if let Some(colour) = grey_colour(piece) {
+                unsafe {
+                    render_scaled_colored_blend(
+                        sprite,
+                        x + dx * scale,
+                        y + dy * scale,
+                        0.0,
+                        scale,
+                        colour,
+                        BLEND_ADDITIVE,
+                    )
+                };
+            }
+            weight -= piece;
+        }
+    }
 }
 
 /// The HGE object pointer global (deref once): `hge = *(0x143a119e0)`.
@@ -1625,8 +1723,17 @@ mod tests {
     }
 
     fn trampoline_parts(dashboard: config::Dashboard) -> (Vec<u8>, usize, Option<usize>) {
+        trampoline_parts_with(dashboard, false)
+    }
+
+    fn trampoline_parts_with(
+        dashboard: config::Dashboard,
+        xray_bloom: bool,
+    ) -> (Vec<u8>, usize, Option<usize>) {
         const BASE: usize = 0x1_4004_0000;
-        let code = trampoline(dashboard).build(BASE).expect("builds");
+        let code = trampoline(dashboard, xray_bloom)
+            .build(BASE)
+            .expect("builds");
         let blit = (PANEL_BLIT as u64).to_le_bytes();
         let blit_at = code.windows(8).position(|window| window == blit);
         let draw = (draw_overlay as *const () as usize as u64).to_le_bytes();
@@ -1690,6 +1797,16 @@ mod tests {
         let displacement = i32::from_le_bytes(code[jump_at + 1..].try_into().unwrap());
         let next = (BASE + jump_at + 5) as isize;
         assert_eq!(next + displacement as isize, TARGET_CALL_RESUME as isize);
+    }
+
+    #[test]
+    fn the_small_bloom_trampoline_leaves_the_blit_to_the_dashboard() {
+        // With `xray_bloom` the small dashboard draws the panel over its own halo, so the stock
+        // additive blit beneath would double the schematic.
+        let (_, _, blit_at) = trampoline_parts_with(config::Dashboard::Small, true);
+        assert_eq!(blit_at, None);
+        let (_, _, blit_at) = trampoline_parts_with(config::Dashboard::Large, true);
+        assert_eq!(blit_at, None, "large never replays it");
     }
 
     #[test]
@@ -1906,6 +2023,49 @@ mod tests {
                 "{site:#x} appears twice"
             );
         }
+    }
+
+    #[test]
+    fn the_bloom_kernel_is_a_normalised_two_scale_blur() {
+        let taps = bloom_kernel(1.0, 6.0);
+        assert_eq!(taps.len(), 50, "two 5 x 5 binomial kernels");
+        let total: f32 = taps.iter().map(|(_, _, weight)| weight).sum();
+        assert!((total - 1.0).abs() < 1e-5, "unit energy: {total}");
+        // The offsets are symmetric about the panel centre and the tight scale stays inside the
+        // wide one; both are in panel pixels, scaled by the radius.
+        let widest = taps
+            .iter()
+            .map(|(dx, dy, _)| dx.abs().max(dy.abs()))
+            .fold(0.0f32, f32::max);
+        assert!(
+            (widest - 12.0).abs() < 1e-4,
+            "two samples of the wide sigma: {widest}"
+        );
+        let sum_x: f32 = taps.iter().map(|(dx, _, _)| dx).sum();
+        let sum_y: f32 = taps.iter().map(|(dy, _, _)| dy).sum();
+        assert!(sum_x.abs() < 1e-4 && sum_y.abs() < 1e-4, "centred");
+        let scaled: f32 = bloom_kernel(2.5, 6.0)
+            .iter()
+            .map(|(_, _, weight)| weight)
+            .sum();
+        assert!(
+            (scaled - 2.5).abs() < 1e-5,
+            "strength scales linearly: {scaled}"
+        );
+        assert!(bloom_kernel(0.0, 6.0).is_empty());
+        assert!(bloom_kernel(1.0, 0.0).is_empty());
+        assert!(bloom_kernel(f32::NAN, 6.0).is_empty());
+        assert!(bloom_kernel(1.0, f32::INFINITY).is_empty());
+    }
+
+    #[test]
+    fn the_bloom_colour_is_a_grey_multiplier() {
+        assert_eq!(grey_colour(1.0), Some(0xffff_ffff));
+        assert_eq!(grey_colour(0.5), Some(0xff80_8080));
+        assert_eq!(grey_colour(0.0), None);
+        assert_eq!(grey_colour(-1.0), None);
+        assert_eq!(grey_colour(f32::NAN), None);
+        assert_eq!(grey_colour(2.0), Some(0xffff_ffff), "capped to white");
     }
 
     #[test]

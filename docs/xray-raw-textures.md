@@ -2,7 +2,7 @@
 
 Status: **observed in play 2026-11-29 (v1.1.5, user)**, documented on request. It is a *side effect*
 of the backdrop work, treated as a bug for now and as a feature candidate later.
-Related: `docs/DESIGN.md` section 7.2, `NEXTCHATMESSAGE.md` section 4b.
+Related: `docs/DESIGN.md` section 7.2.
 
 ## What the user sees
 

@@ -6,7 +6,7 @@ video. Every frame, window, dial, needle and lamp is a config value, so a custom
 rebuild. One dashboard is drawn at a time, chosen in the config; `vanilla` leaves the battle HUD
 untouched.
 
-Version **1.5.0** — MIT — [changelog](CHANGELOG.md) — [design notes and engine reference](docs/DESIGN.md)
+Version **1.8.0** - MIT - [changelog](CHANGELOG.md) - [design notes and engine reference](docs/DESIGN.md)
 — [github.com/Duumvir-hf/hf_custom-hud](https://github.com/Duumvir-hf/hf_custom-hud)
 
 The mod's own files keep their original names (`hf_dynamic_hud.dll`,
@@ -69,6 +69,13 @@ The panel numbers (TADS timer, FUEL, EVAC, FSS, expendables) are gone in `large`
 draws inside the panel are skipped, so only the schematics remain. `xray_text: true` brings the text
 back; the two values that matter in a fight now live on the lower gauge pair.
 
+`xray_bloom: true` gives the ship overviews the pre-release bloom glow: a blurred additive halo
+is drawn first and the crisp panel goes over it, so the bright schematic and text bleed a soft
+glow around themselves while their own colours stay untouched.
+It works on both dashboards that draw the overview (`small` and `large`); the game's own bloom pass
+never sees the HUD layer, so the stock HUD has no bloom there either.
+`xray_bloom_strength` sets how bright the halo is and `xray_bloom_radius` how soft it is.
+
 The gauge needles and the MW dial are drawn with the `avion_arrow_*` needles shipped in
 `Midground4`; the artwork's own needles were removed when the frame was reconstructed from the video
 still.
@@ -112,6 +119,9 @@ image there is resampled to 4096² and comes back as a magnified crop of itself.
 | `xray_background` | `false` | `large` only: `false` (default) draws the two x-ray panels additively and skips their own backdrop/scanline layer, so a window shows only the ship schematic and its text over the frame art; `true` keeps the stock panel exactly as the game draws it, backdrop, scanlines and opaque composite included |
 | `xray_clear` | `"transparent"` | `large` only: the panels' own backdrop. The game clears each panel's render target to a flat blue-grey (`0xff323c3c`) before drawing into it; `"transparent"` turns that clear transparent so only the schematic and the text show, `"vanilla"` keeps the dark plate |
 | `xray_text` | `true` | `large` only: `false` skips the 14 text draws the ship panels do inside themselves, so both x-ray windows show only the ship schematic. The target's fuel and FSS values are on the lower gauge pair instead |
+| `xray_bloom` | `false` | `small` and `large`: `true` adds the pre-release-style bloom halo around the x-ray ship panels (a blurred additive halo under the crisp panel, so the schematic keeps its colours); `false` is the stock unbloomed look |
+| `xray_bloom_strength` | `1.0` | how bright the bloom halo is, as a multiple of the panel image's own brightness: `1.0` adds a blurred copy of equal energy |
+| `xray_bloom_radius` | `6.0` | how soft the bloom halo is, in panel pixels (the 350 × 300 schematic space); it scales with the panel where the panel is drawn enlarged |
 | `xray_skip` | `"none"` | **all dashboards, `vanilla` included**: which of the ship panel's three in-panel composite draws stay switched off — `"none"` (default, the game's own rendering), `"pre"`, `"mid"`, `"post"`, `"both"` (pre + post) or `"all"`. `"both"` leaves the panels drawing their raw part textures plus the red damage overlay instead of the x-ray look; `"mid"`/`"all"` also break the panel text layout, so they are diagnostics, not settings. See `docs/xray-raw-textures.md` |
 | `verbose_logging` | `false` | one line per battle with the values and the frame position, plus the live blend state once |
 | `probe_draws` | `false` | diagnostics: logs the big sprite draws and the draws right after a ship panel starts rendering (it hooks two renderer functions, so leave it off for normal play) |

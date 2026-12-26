@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.8.0 - 2026-12-26 - x-ray bloom
+
+The pre-release ship overviews had bloom; the 1.163 x-ray panels do not, because the game's battle
+bloom chain blurs only the world scene and never the HUD. New `xray_bloom` option (`false` by
+default) draws a pre-release-style bloom halo around the ship-panel sprites on both `small` and
+`large`: a blurred additive halo under the crisp panel, so the schematic keeps its own colours and
+the glow shows around it (and through the translucent hull).
+
+* `xray_bloom`: `true` enables the halo (`false` is the stock unbloomed look).
+* `xray_bloom_strength` (default `1.0`): how bright the halo is, as a multiple of the panel image.
+* `xray_bloom_radius` (default `6.0`): how soft the halo is, in panel pixels (the 350 x 300
+  schematic space); it scales with the panel at any window size.
+
+No new hooks: the halo is drawn in `DefaultShader` passes around the existing ones (`large`:
+halo, crisp panels opaque, lamps; `small`: halo, then the opaque frame with the crisp panel
+alpha-blended over it). 61 tests. DLL
+`94B8928FBA6C0AD5C9858BF3822CBB842EF6EFD2F9EF027FF717B781231838A6` (557 568 B), shipped config
+`CDF5572E810929C2F6CA368DE68D18BAB486B22FFD6ADE90168FD1F1EDEF1781`.
+
 ## 1.7.1 - 2026-12-02
 
 **Art only.** `Midground6.png` was re-exported (the user's further edits to the two frames; the `.res`

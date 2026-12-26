@@ -124,7 +124,9 @@ pub(crate) unsafe fn draw(panel_x: f32, panel_y: f32, player_sprite: usize, enem
     // The player's own x-ray in the left window and the target's in the screen. `xray_background`
     // puts them in the opaque pass, i.e. the panel's own dark backdrop covers the art; the default
     // draws them additively in the lamp pass below, where only the schematic and its text show.
-    if config.xray_background {
+    // With `xray_bloom` the panels move to their own opaque pass after the bloom halo instead, so
+    // the halo sits under them and cannot wash their colours out.
+    if config.xray_background && !config.xray_bloom {
         for (sprite, window) in [
             (player_sprite, layout.windows.player),
             (enemy_sprite, layout.windows.target),
@@ -201,6 +203,48 @@ pub(crate) unsafe fn draw(panel_x: f32, panel_y: f32, player_sprite: usize, enem
     // Flush the opaque batch now, while the dashboard still owns the current shader.
     unsafe { shader.finish() };
 
+    // The pre-release bloom around both x-ray panels. The halo is additive copies of the panel
+    // sprites, drawn first; the crisp panels then go through their own opaque pass on top, so the
+    // halo glows around and through the translucent hull but never adds to the crisp colours (which
+    // turned the whole schematic white when the halo was laid over it).
+    if config.xray_bloom {
+        if let Some(mut halo) = unsafe { hud::DefaultShader::begin() } {
+            for (sprite, window) in [
+                (player_sprite, layout.windows.player),
+                (enemy_sprite, layout.windows.target),
+            ] {
+                unsafe {
+                    bloom_panel(
+                        sprite,
+                        window,
+                        &layout.windows,
+                        (frame_x, frame_y),
+                        config.xray_bloom_strength,
+                        config.xray_bloom_radius,
+                    )
+                };
+            }
+            unsafe { halo.finish() };
+        }
+        if let Some(mut crisp) = unsafe { hud::DefaultShader::begin() } {
+            for (sprite, window) in [
+                (player_sprite, layout.windows.player),
+                (enemy_sprite, layout.windows.target),
+            ] {
+                unsafe {
+                    draw_panel(
+                        sprite,
+                        window,
+                        &layout.windows,
+                        (frame_x, frame_y),
+                        hud::BLEND_OPAQUE,
+                    )
+                };
+            }
+            unsafe { crisp.finish() };
+        }
+    }
+
     // The lamps are additive, and `Render_SetBlendState` is bound *before* the vertices are
     // emitted, so the state at the moment the batch is flushed decides the whole batch. Mixing the
     // additive lamps into the opaque batch turned the frame and the needles additive too (the
@@ -210,7 +254,7 @@ pub(crate) unsafe fn draw(panel_x: f32, panel_y: f32, player_sprite: usize, enem
     // which is why they let the battlefield through and show only their bright content, and that is
     // what a `large` window wants - the frame art's own screen stays visible under the schematic.
     if let Some(mut lamps) = unsafe { hud::DefaultShader::begin() } {
-        if !config.xray_background {
+        if !config.xray_background && !config.xray_bloom {
             for (sprite, window) in [
                 (player_sprite, layout.windows.player),
                 (enemy_sprite, layout.windows.target),
@@ -357,6 +401,36 @@ fn lamp_art_size(lamps: &Lamps, sprite: usize) -> f32 {
     }
 }
 
+/// Where one stock ship panel sits when centred in one of the frame's windows: the position of the
+/// sprite's hotspot (what `Gfx_QuadRenderEx` places) and the draw scale. `None` when the sprite has
+/// not been seen yet.
+///
+/// # Safety
+///
+/// Game thread; `sprite` must be zero or a live media sprite.
+unsafe fn panel_placement(
+    sprite: usize,
+    window: [f32; 4],
+    windows: &Windows,
+    frame: (f32, f32),
+) -> Option<(f32, f32, f32)> {
+    if sprite < 0x1_0000 {
+        return None;
+    }
+    let scale = windows.draw_scale(window);
+    let drawn = (windows.panel_size[0] * scale, windows.panel_size[1] * scale);
+    let top_left = (
+        window[0] + (window[2] - drawn.0) * 0.5,
+        window[1] + (window[3] - drawn.1) * 0.5,
+    );
+    let (hotspot_x, hotspot_y) = unsafe { hud::sprite_hotspot(sprite) };
+    Some((
+        frame.0 + top_left.0 + scale * hotspot_x,
+        frame.1 + top_left.1 + scale * hotspot_y,
+        scale,
+    ))
+}
+
 /// Draws one stock ship panel centred in one of the frame's windows.
 ///
 /// # Safety
@@ -369,27 +443,31 @@ unsafe fn draw_panel(
     frame: (f32, f32),
     blend: u32,
 ) {
-    if sprite < 0x1_0000 {
+    let Some((x, y, scale)) = (unsafe { panel_placement(sprite, window, windows, frame) }) else {
         return;
-    }
-    let scale = windows.draw_scale(window);
-    let drawn = (windows.panel_size[0] * scale, windows.panel_size[1] * scale);
-    let top_left = (
-        window[0] + (window[2] - drawn.0) * 0.5,
-        window[1] + (window[3] - drawn.1) * 0.5,
-    );
-    let (hotspot_x, hotspot_y) = unsafe { hud::sprite_hotspot(sprite) };
-    unsafe {
-        hud::render_scaled_colored_blend(
-            sprite,
-            frame.0 + top_left.0 + scale * hotspot_x,
-            frame.1 + top_left.1 + scale * hotspot_y,
-            0.0,
-            scale,
-            hud::WHITE,
-            blend,
-        )
     };
+    unsafe {
+        hud::render_scaled_colored_blend(sprite, x, y, 0.0, scale, hud::WHITE, blend);
+    }
+}
+
+/// Draws the bloom halo of one stock ship panel centred in one of the frame's windows.
+///
+/// # Safety
+///
+/// Game thread, in an additive pass between `DefaultShader::begin` and `finish`.
+unsafe fn bloom_panel(
+    sprite: usize,
+    window: [f32; 4],
+    windows: &Windows,
+    frame: (f32, f32),
+    strength: f32,
+    radius: f32,
+) {
+    let Some((x, y, scale)) = (unsafe { panel_placement(sprite, window, windows, frame) }) else {
+        return;
+    };
+    unsafe { hud::bloom_panel(sprite, x, y, scale, strength, radius) };
 }
 
 /// Logs what the engine actually bound for the frame, once. If the art were ever folded into an

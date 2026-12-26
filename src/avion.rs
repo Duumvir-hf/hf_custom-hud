@@ -26,8 +26,9 @@ static LOGGED_VALUES: AtomicBool = AtomicBool::new(false);
 
 /// # Safety
 ///
-/// Game thread, inside `VideoTask_RenderBattleScene`.
-pub(crate) unsafe fn draw(panel_x: f32, panel_y: f32) {
+/// Game thread, inside `VideoTask_RenderBattleScene`. `panel_sprite` is the stock left panel sprite
+/// the trampoline just blitted at `(panel_x, panel_y)`.
+pub(crate) unsafe fn draw(panel_x: f32, panel_y: f32, panel_sprite: usize) {
     let config = config::get();
     let layout = &config.small;
 
@@ -42,24 +43,68 @@ pub(crate) unsafe fn draw(panel_x: f32, panel_y: f32) {
         None
     };
 
+    // The frame is placed so that its screen cut-out holds the panel; the config values nudge it.
+    let frame_x = panel_x - layout.screen_cutout[0] + config.frame_offset_x;
+    let frame_y = panel_y - layout.screen_cutout[1] + config.frame_offset_y;
+    let bloom = config.xray_bloom && panel_sprite >= 0x1_0000;
+    let panel_anchor = if bloom {
+        let (hotspot_x, hotspot_y) = unsafe { hud::sprite_hotspot(panel_sprite) };
+        Some((panel_x + hotspot_x, panel_y + hotspot_y))
+    } else {
+        None
+    };
+
+    // The pre-release bloom halo goes first, in its own additive pass, so the crisp panel and the
+    // opaque frame can go over it: the glow shows around the schematic instead of washing its
+    // colours out. (Mixing additive quads into the opaque frame batch makes the whole batch
+    // additive - see the `large` dashboard's lamp pass.)
+    if let Some((panel_x, panel_y)) = panel_anchor {
+        if let Some(mut halo) = unsafe { hud::DefaultShader::begin() } {
+            unsafe {
+                hud::bloom_panel(
+                    panel_sprite,
+                    panel_x,
+                    panel_y,
+                    1.0,
+                    config.xray_bloom_strength,
+                    config.xray_bloom_radius,
+                )
+            };
+            unsafe { halo.finish() };
+        }
+    }
+
     // Never overlay a broken dashboard: without the effect swap the current pass's shader decides
     // the technique, and the sprite path needs `ShaderDefault`'s texture-array technique.
     let Some(mut shader) = (unsafe { hud::DefaultShader::begin() }) else {
         return;
     };
 
-    // The frame is placed so that its screen cut-out holds the panel; the config values nudge it.
-    let frame_x = panel_x - layout.screen_cutout[0] + config.frame_offset_x;
-    let frame_y = panel_y - layout.screen_cutout[1] + config.frame_offset_y;
-
     // The frame first: the panel quad was just flushed, and the art's screen cut-out is
     // transparent, so the panel shows through it.
     if let Some(frame) = frame {
         let hotspot = match layout.frame.hotspot {
-            Some(hotspot) => hotspot,
+            Some(spot) => spot,
             None => unsafe { hud::sprite_hotspot(frame) }.into(),
         };
         unsafe { hud::render(frame, frame_x + hotspot[0], frame_y + hotspot[1], 0.0) };
+    }
+
+    // With `xray_bloom` the trampoline skipped the stock panel blit and the dashboard composites
+    // the panel itself, alpha-blended over the halo: opaque parts keep their own colour and the
+    // halo only shines around (or through a translucent hull) instead of adding to every pixel.
+    if let Some((panel_x, panel_y)) = panel_anchor {
+        unsafe {
+            hud::render_scaled_colored_blend(
+                panel_sprite,
+                panel_x,
+                panel_y,
+                0.0,
+                1.0,
+                hud::WHITE,
+                hud::BLEND_OPAQUE,
+            )
+        };
     }
 
     let values = unsafe { hud::ship_values() };

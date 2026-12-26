@@ -611,3 +611,44 @@ text; the needles, gauges and lamps have no localised variant and are never re-n
 `0,0` and `0,339`, one shared hotspot), so the English frame ships with the mod and the Russian one is
 the fallback name. Nothing is re-read per frame - the cache holds the resolved handle - so a language
 change applies on the next launch.
+
+## 12. The x-ray bloom (`xray_bloom`, v1.8.0, 2026-12-26)
+
+The pre-release ship overviews had bloom on them; 1.163's ship panels do not. The frame's motion and
+aim layers still show the game's own battle bloom, but it never includes the HUD: the two panel blits
+(`0x1403090fc` / `0x140309151`) do happen before the bloom call at `0x1403099ce`, yet
+`Bloom_RenderChainBattle` (`0x1402f5f20`) builds its blurred inputs from `DAT_14800eed0` / RT
+`0x14800eed8`, the world-scene snapshot, and only `ps_final`'s crisp `_base` samples the frame target
+(`param_1`). So the panels can be in the crisp base and never in the blur; the mod has to provide the
+halo itself.
+
+The mod's bloom is a **blurred additive copy** of each panel sprite, i.e. the same sum the game's
+`Bloom_ps ps_final` does (`base + bloom2 + bloom4 + bloom8 + bloom16`, with no bright-pass):
+
+* `hud::bloom_kernel(strength, radius)` builds 50 taps in panel pixels: two separable 5 x 5 binomial
+  kernels (`[1,4,6,4,1]/16`, variance = one sample spacing, so the spacing is the Gaussian sigma), the
+  tight one at `0.5 * radius` with a `0.45` share and the wide one at `radius` with the `0.55` share.
+  The weights sum to `strength`, so `1.0` adds a blurred copy of equal energy.
+* `hud::bloom_panel` draws every tap as the same panel sprite with `Gfx_QuadRenderEx` in
+  `hud::BLEND_ADDITIVE` (`0x00`: `ps_modulate` with `DestBlend ONE`, bit 4 clear - the §4 trap),
+  offset by `tap * draw_scale` and coloured by `grey_colour(weight)` (RGB = alpha = the multiplier;
+  `ps_modulate` multiplies the texture by it and additively blends `rgb * alpha`). A tap above white
+  is split into several white/partial copies instead of being clamped.
+* `large` draws the halo for both panels in its own additive `DefaultShader` pass, then draws the
+  crisp panels in an opaque pass (`BLEND_OPAQUE`) on top; the additive lamp pass follows. The
+  panels are skipped in the first opaque pass and in the lamp pass while `xray_bloom` is on, in
+  both `xray_background` modes. `small` opens an additive pass for the halo before its opaque pass,
+  draws the frame, then composites the crisp panel alpha-blended over it (the trampoline skips the
+  stock blit when `dashboard == "small"` and `xray_bloom` is on, so the schematic is not drawn
+  twice).
+* **The halo must sit under the crisp panel, not over it.** Probe 1 drew the additive halo on top
+  of the additive panel: `1 + 1 = 2` on every pixel turned the whole schematic white (the hull's
+  brightness lift saturates, and the coloured parts clip to white), user report 2026-12-26. With
+  the halo first and the panel alpha-blended over it, opaque parts keep their own colour and the
+  halo only shows around them (or through a translucent hull, where `(1 - alpha)` lets it bleed),
+  so `xray_bloom_strength` can be raised without washing the colours out.
+* The radius is in panel pixels and multiplied by the panel draw scale, so the halo keeps its
+  proportion to the schematic in both dashboards and in either `large` window.
+* `xray_bloom` defaults to `false` (the stock unbloomed panels); `vanilla` installs no hook and
+  draws nothing, as always. The keys are `xray_bloom`, `xray_bloom_strength` (1.0) and
+  `xray_bloom_radius` (6.0).

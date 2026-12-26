@@ -75,7 +75,7 @@ unsafe fn install(config: &config::Config) -> Result<(), String> {
             session.detour_trampoline(
                 hud::CALL_SITE,
                 hud::CALL_BYTES.len(),
-                hud::trampoline(config.dashboard),
+                hud::trampoline(config.dashboard, config.xray_bloom),
             )
         } {
             Ok(_) => log::info!(
@@ -354,7 +354,8 @@ unsafe extern "C" fn init() -> bool {
             "hf_dynamic_hud: ignoring unknown config key '{key}' - valid keys: enabled, \
              dashboard, engine_temp_max, overheat_lamp_temp, afterburner_multiplier, frame_offset_x, \
              frame_offset_y, needle_smoothing_seconds, xray_background, xray_skip, xray_clear, \
-             xray_text, verbose_logging, probe_draws, small, large"
+             xray_text, xray_bloom, xray_bloom_strength, xray_bloom_radius, verbose_logging, \
+             probe_draws, small, large"
         );
     }
     if !config.enabled {
@@ -396,7 +397,7 @@ unsafe extern "C" fn init() -> bool {
     log::info!(
         "hf_dynamic_hud: dashboard '{}', engine temp full scale {:.0}, afterburner x{:.2}, frame \
          offset ({:.0}, {:.0}), x-ray panel backdrop {}, composite skip {}, panel clear {}, panel \
-         text {}, verbose={}",
+         text {}, x-ray bloom {}, verbose={}",
         config.dashboard.name(),
         config.engine_temp_max,
         config.afterburner_multiplier,
@@ -406,6 +407,7 @@ unsafe extern "C" fn init() -> bool {
         config.xray_skip.name(),
         config.xray_clear.name(),
         if config.xray_text { "on" } else { "off" },
+        if config.xray_bloom { "on" } else { "off" },
         config.verbose_logging
     );
     if config.probe_draws {

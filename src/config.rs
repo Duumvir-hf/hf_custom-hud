@@ -160,6 +160,17 @@ pub(crate) struct Config {
     /// skip the 14 text draws, leaving only the schematics. The values move onto the lower gauge pair
     /// (target fuel and FSS charges) instead.
     pub xray_text: bool,
+    /// `small` and `large`: draw the pre-release-style bloom halo around the x-ray ship panels -
+    /// blurred, additive copies of each panel image (the game's own bloom never sees the HUD layer,
+    /// so the panels get none). Off by default, which is the stock unbloomed look.
+    pub xray_bloom: bool,
+    /// How bright the bloom halo is, as a multiple of the panel image's own brightness: `1.0` adds a
+    /// blurred copy of equal energy, `0.0` nothing.
+    pub xray_bloom_strength: f32,
+    /// How soft the bloom halo is, in panel pixels (the 350 x 300 schematic space): the standard
+    /// deviation of the wide blur. It scales with the panel where the panel is drawn enlarged, so
+    /// the halo keeps the same proportion to the schematic in both dashboards.
+    pub xray_bloom_radius: f32,
     /// One line per battle with the raw values and the frame position.
     pub verbose_logging: bool,
     /// Installs the draw probes: every sprite whose artwork is at least 100 px on a side, plus the
@@ -190,6 +201,9 @@ impl Default for Config {
             xray_skip: XraySkip::default(),
             xray_clear: PanelClear::default(),
             xray_text: true,
+            xray_bloom: false,
+            xray_bloom_strength: 1.0,
+            xray_bloom_radius: 6.0,
             verbose_logging: false,
             probe_draws: false,
             small: SmallLayout::default(),
@@ -221,6 +235,8 @@ impl Config {
             self.needle_smoothing_seconds,
             defaults.needle_smoothing_seconds,
         );
+        config.xray_bloom_strength = finite(self.xray_bloom_strength, defaults.xray_bloom_strength);
+        config.xray_bloom_radius = finite(self.xray_bloom_radius, defaults.xray_bloom_radius);
         config.small = self.small.sanitised();
         config.large = self.large.sanitised();
         config
@@ -313,6 +329,9 @@ mod tests {
             config.xray_text,
             "the panels keep their own text unless asked otherwise"
         );
+        assert!(!config.xray_bloom, "the stock unbloomed panels by default");
+        assert_eq!(config.xray_bloom_strength, 1.0);
+        assert_eq!(config.xray_bloom_radius, 6.0);
     }
 
     #[test]
@@ -367,6 +386,8 @@ mod tests {
             afterburner_multiplier: f32::INFINITY,
             frame_offset_x: f32::NEG_INFINITY,
             frame_offset_y: f32::NAN,
+            xray_bloom_strength: f32::NAN,
+            xray_bloom_radius: f32::INFINITY,
             ..Config::default()
         };
         assert_eq!(config.sanitised(), Config::default());
@@ -393,6 +414,22 @@ mod tests {
         let removed: Config =
             serde_json::from_str(r#"{ "xray_background": false }"#).expect("parses");
         assert!(!removed.xray_background);
+    }
+
+    #[test]
+    fn the_xray_bloom_switch_reads_its_three_keys() {
+        let bloom: Config = serde_json::from_str(
+            r#"{ "xray_bloom": true, "xray_bloom_strength": 1.5, "xray_bloom_radius": 8.0 }"#,
+        )
+        .expect("parses");
+        assert!(bloom.xray_bloom);
+        assert_eq!(bloom.xray_bloom_strength, 1.5);
+        assert_eq!(bloom.xray_bloom_radius, 8.0);
+        let off: Config = serde_json::from_str(r#"{ "xray_bloom": false }"#).expect("parses");
+        assert!(!off.xray_bloom);
+        assert_eq!(off.xray_bloom_strength, 1.0, "the defaults stay");
+        assert_eq!(off.xray_bloom_radius, 6.0);
+        assert!(serde_json::from_str::<Config>(r#"{ "xray_bloom": "yes" }"#).is_err());
     }
 
     #[test]
